@@ -110,6 +110,41 @@ async def test_open_stat_truncate_close(tmp_path, uring):
 
 
 @aiomisc.timeout(5)
+async def test_truncate_without_opcode(tmp_path, uring, monkeypatch):
+    monkeypatch.setattr(uring, "FTRUNCATE_SUPPORTED", False)
+    path = tmp_path / "file"
+    path.write_bytes(b"abcdef")
+    async with uring.AsyncioContext(sqpoll=False) as context:
+        fd = await context.open(path, os.O_RDWR)
+        try:
+            with patch.object(
+                context.loop, "run_in_executor", wraps=context.loop.run_in_executor,
+            ) as executor:
+                await context.truncate(fd, 3)
+                executor.assert_called_once_with(None, os.ftruncate, fd, 3)
+            assert await context.read(3, fd, 0) == b"abc"
+            assert (await context.stat(fd)).st_size == 3
+        finally:
+            await context.close_file(fd)
+
+
+@aiomisc.timeout(5)
+async def test_cancel_executor_truncate(uring, monkeypatch):
+    monkeypatch.setattr(uring, "FTRUNCATE_SUPPORTED", False)
+    async with uring.AsyncioContext(sqpoll=False) as context:
+        pending = context.loop.create_future()
+        with patch.object(context.loop, "run_in_executor", return_value=pending):
+            task = asyncio.create_task(context.truncate(-1, 0))
+            await checkpoint()
+            task.cancel()
+            await checkpoint()
+            assert not task.done()
+            pending.set_result(None)
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+
+@aiomisc.timeout(5)
 async def test_paths_and_symlink_policy(tmp_path, uring):
     async with uring.AsyncioContext(sqpoll=False) as context:
         directory = tmp_path / "directory"
@@ -176,8 +211,12 @@ async def test_errno_and_filenames(tmp_path, uring):
 
         fd = await context.open(tmp_path / "file", os.O_CREAT | os.O_RDWR)
         try:
-            with pytest.raises(OSError) as caught:
+            with patch.object(
+                context.loop, "run_in_executor", wraps=context.loop.run_in_executor,
+            ) as executor, pytest.raises(OSError) as caught:
                 await context.truncate(fd, -1)
+            if uring.FTRUNCATE_SUPPORTED:
+                executor.assert_not_called()
             assert caught.value.errno == errno.EINVAL
         finally:
             await context.close_file(fd)
@@ -282,8 +321,11 @@ async def test_no_userspace_or_executor_fallback(tmp_path, uring):
             await context.mkdir(directory)
             fd = await context.open(directory / "file", os.O_CREAT | os.O_RDWR)
             try:
-                await context.truncate(fd, 4)
-                assert (await context.stat(fd)).st_size == 4
+                if uring.FTRUNCATE_SUPPORTED:
+                    await context.truncate(fd, 4)
+                    assert (await context.stat(fd)).st_size == 4
+                else:
+                    assert (await context.stat(fd)).st_size == 0
             finally:
                 await context.close_file(fd)
             await context.link(directory / "file", directory / "link")

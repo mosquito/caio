@@ -7,6 +7,7 @@ from .abstract import AbstractContext, AbstractOperation
 # True if this kernel/process can actually negotiate IORING_SETUP_SQPOLL -
 # probed once at import time (see linux_uring.c's PyInit_linux_uring).
 SQPOLL_ALLOWED: bool
+FTRUNCATE_SUPPORTED: bool
 
 # noinspection PyPropertyDefinition
 class Context(AbstractContext):

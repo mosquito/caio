@@ -5,7 +5,7 @@ from functools import partial
 
 from .abstract import CloseError
 from .asyncio_base import AsyncioContextBase
-from .linux_uring import SQPOLL_ALLOWED, Context, Operation
+from .linux_uring import FTRUNCATE_SUPPORTED, SQPOLL_ALLOWED, Context, Operation
 
 
 class AsyncioContext(AsyncioContextBase):
@@ -196,8 +196,22 @@ class AsyncioContext(AsyncioContextBase):
         return await self.submit(op)
 
     async def truncate(self, fd: int, length: int = 0) -> None:
-        """Truncate through IORING_OP_FTRUNCATE (Linux 6.9+); no fallback."""
-        await self.submit(Operation.ftruncate(fd, length))
+        """Use the executor if the kernel does not confirm FTRUNCATE support."""
+        if FTRUNCATE_SUPPORTED:
+            await self.submit(Operation.ftruncate(fd, length))
+            return
+
+        async with self.semaphore:
+            if self._closed:
+                raise RuntimeError("context is closed")
+            self._filesystem_operations += 1
+            try:
+                future = self.loop.run_in_executor(None, os.ftruncate, fd, length)
+                cancelled = await self._wait_completion(future)
+                if cancelled is not None:
+                    raise cancelled
+            finally:
+                self._filesystem_operations -= 1
 
     async def mkdir(
         self, path: str | bytes | os.PathLike[str] | os.PathLike[bytes], mode: int = 0o777,

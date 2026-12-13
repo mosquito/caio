@@ -2066,6 +2066,19 @@ PyMODINIT_FUNC PyInit_linux_uring(void) {
         }
         return NULL;
     }
+    const unsigned int count = CAIO_IORING_OP_FTRUNCATE + 1;
+    struct io_uring_probe *ops = calloc(
+        1, sizeof(*ops) + count * sizeof(*ops->ops)
+    );
+    if (ops == NULL) {
+        close(probe_fd);
+        return PyErr_NoMemory();
+    }
+    int ftruncate_supported =
+        io_uring_register(probe_fd, IORING_REGISTER_PROBE, ops, count) == 0 &&
+        ops->ops_len >= count &&
+        (ops->ops[CAIO_IORING_OP_FTRUNCATE].flags & IO_URING_OP_SUPPORTED);
+    free(ops);
     close(probe_fd);
 
     /* Probe whether SQPOLL is actually usable (kernel + capabilities) -
@@ -2086,6 +2099,11 @@ PyMODINIT_FUNC PyInit_linux_uring(void) {
     if (m == NULL)
         return NULL;
     if (CAIO_DECLARE_FREE_THREADED(m) < 0) {
+        Py_DECREF(m);
+        return NULL;
+    }
+
+    if (PyModule_AddObject(m, "FTRUNCATE_SUPPORTED", PyBool_FromLong(ftruncate_supported)) < 0) {
         Py_DECREF(m);
         return NULL;
     }
