@@ -5,7 +5,10 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#ifndef STATX_BASIC_STATS
 #include <linux/stat.h>
+#endif
 #include <sys/sysmacros.h>
 #include <limits.h>
 #include <poll.h>
