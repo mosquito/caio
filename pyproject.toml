@@ -44,6 +44,10 @@ develop = [
   "setuptools",
 ]
 
+[tool.coverage.run]
+source = ["caio"]
+relative_files = true
+
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"
 

@@ -1,10 +1,13 @@
-from .asyncio_base import AsyncioContextBase
+from ._worker_asyncio import WorkerContext
 from .linux_aio import Context, Operation
 
 
-class AsyncioContext(AsyncioContextBase):
+class AsyncioContext(WorkerContext):
     OPERATION_CLASS = Operation
     CONTEXT_CLASS = Context
+
+    def _schedule(self, func, *args):
+        return self.loop.run_in_executor(None, func, *args)
 
     def _create_context(self, max_requests):
         context = super()._create_context(max_requests)
@@ -83,5 +86,14 @@ class AsyncioContext(AsyncioContextBase):
             self.context.poll()
         except BlockingIOError:
             pass
-        while self.context.process_events():
-            pass
+        self._process_events()
+
+    def _process_events(self):
+        if self._closed:
+            return
+        try:
+            while self.context.process_events():
+                pass
+        except InterruptedError:
+            # The eventfd is empty. Retry on the next loop iteration.
+            self.loop.call_soon(self._process_events)

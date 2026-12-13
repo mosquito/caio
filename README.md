@@ -18,37 +18,48 @@ Example
 
 ```python
 import asyncio
+import os
+
 from caio import AsyncioContext
 
-loop = asyncio.get_event_loop()
 
 async def main():
-    # max_requests=128 by default
-    ctx = AsyncioContext(max_requests=128)
-
-    with open("test.file", "wb+") as fp:
-        fd = fp.fileno()
-
-        # Execute one write operation
-        await ctx.write(b"Hello world", fd, offset=0)
-
-        # Execute one read operation
-        print(await ctx.read(32, fd, offset=0))
-
-        # Execute one fdsync operation
-        await ctx.fdsync(fd)
-
-        op1 = ctx.write(b"Hello from ", fd, offset=0)
-        op2 = ctx.write(b"async world", fd, offset=11)
-
-        await asyncio.gather(op1, op2)
-
-        print(await ctx.read(32, fd, offset=0))
-        # Hello from async world
+    async with AsyncioContext() as ctx:
+        fd = await ctx.open("test.file", os.O_CREAT | os.O_RDWR | os.O_TRUNC)
+        try:
+            await asyncio.gather(
+                ctx.write(b"Hello ", fd, offset=0),
+                ctx.write(b"world", fd, offset=6),
+            )
+            await ctx.fdsync(fd)
+            size = (await ctx.stat(fd)).st_size
+            print(await ctx.read(size, fd, offset=0))
+            await ctx.truncate(fd, 5)
+        finally:
+            await ctx.close_file(fd)
 
 
-loop.run_until_complete(main())
+asyncio.run(main())
 ```
+
+All four asyncio backends support `open`, `stat`, `truncate`, and `close_file`.
+Use a path or a file descriptor with `stat`. Use `close_file(fd)` to close
+a descriptor. Use `close()` to stop the context.
+
+The thread backends use their own pools for these operations.
+`linux_aio` uses the event loop executor. `linux_uring` uses the executor
+only for `truncate` if the kernel does not confirm support for that operation.
+
+If you cancel an open request, caio closes any descriptor that it receives.
+Once `close_file` starts, it waits for the result before it reports cancellation.
+If it raises `caio.abstract.CloseError`, keep the descriptor only if
+`fd_closed is False`. In all other cases, do not try to close it again.
+
+Use `await caio.wait_completion(future)` to wait through cancellation.
+It returns the first `CancelledError` from the waiting task or `None`.
+Read the value with `future.result()`. After cleanup, raise the returned
+exception if you received one. If the future itself fails or is cancelled,
+`wait_completion` raises that exception.
 
 Selecting a backend
 -------------------

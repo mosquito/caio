@@ -1,10 +1,7 @@
-from .asyncio_base import AsyncioContextBase
+from ._worker_asyncio import WorkerContext
 from .python_aio import Context, Operation
 
 
-class AsyncioContext(AsyncioContextBase):
+class AsyncioContext(WorkerContext):
     OPERATION_CLASS = Operation
     CONTEXT_CLASS = Context
-
-    def _destroy_context(self):
-        self.context.close()

@@ -525,20 +525,20 @@ static PyObject* AIOContext_process_events(
     /* io_getevents() can block for up to `timeout` - release the GIL so
      * this doesn't freeze every other thread in the interpreter for the
      * duration, defeating the entire point of using this asynchronously. */
-    int result;
+    int result, error;
     Py_BEGIN_ALLOW_THREADS
     result = io_getevents(
-        self->ctx,
-        min_requests,
-        max_requests,
-        events,
-        timeout_arg
+        self->ctx, min_requests, max_requests, events, timeout_arg
     );
+    error = errno;
     Py_END_ALLOW_THREADS
 
     if (result < 0) {
         PyMem_Free(events);
-        PyErr_SetFromErrno(PyExc_SystemError);
+        errno = error;
+        PyErr_SetFromErrno(
+            error == EINTR && tv_sec == 0 ? PyExc_InterruptedError : PyExc_SystemError
+        );
         return NULL;
     }
 
