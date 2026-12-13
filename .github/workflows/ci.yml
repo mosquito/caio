@@ -29,6 +29,8 @@ jobs:
 
   tests:
     needs: lint
+    outputs:
+      matrix-size: ${{ strategy.job-total }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -89,22 +91,18 @@ jobs:
           python-version: "${{ matrix.python }}"
       - run: uv sync --extra develop
       - name: Run tests
-        run: uv run pytest --cov=caio --cov-report=term-missing -sv tests
+        run: uv run pytest --cov --cov-report=term-missing -sv tests
         env:
+          COVERAGE_FILE: coverage.data
           FORCE_COLOR: 1
           PYTHON_GIL: ${{ matrix.free_threaded && '0' || '' }}
-      # Each matrix job uploads one part of a parallel build. Coveralls
-      # closes the build and posts the PR status only in the `finish` job
-      # below, after every part arrived. The client reads these variables
-      # in its own step, not in the pytest step.
-      - name: Report coverage
-        run: uv run coveralls
-        continue-on-error: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          COVERALLS_SERVICE_NAME: github
-          COVERALLS_PARALLEL: 'true'
-          COVERALLS_FLAG_NAME: ${{ matrix.os }}-${{ matrix.python }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.os }}-${{ matrix.python }}
+          path: coverage.data
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
   # Builds normally under a regular interpreter, then runs the suite through
   # a free-threaded one of the same X.Y against that same install. The
@@ -134,16 +132,25 @@ jobs:
         env:
           FORCE_COLOR: 1
 
-  # Closes the parallel Coveralls build. `if: always()` keeps the build from
-  # staying open forever when one matrix job fails.
-  finish:
-    needs:
-      - tests
-    if: always()
+  coverage:
+    needs: tests
     runs-on: ubuntu-latest
     steps:
-      - name: Coveralls Finished
-        uses: coverallsapp/github-action@v2
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          parallel-finished: true
+          python-version: "3.14"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-*
+      - name: Combine coverage from all test jobs
+        run: |
+          reports=(coverage-*/coverage.data)
+          test "${#reports[@]}" -eq "${{ needs.tests.outputs.matrix-size }}"
+          uv run --extra develop coverage combine "${reports[@]}"
+          uv run --extra develop coverage report -m
+      - name: Report coverage
+        run: uv run --extra develop coveralls
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COVERALLS_SERVICE_NAME: github
