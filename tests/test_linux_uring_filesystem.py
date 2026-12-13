@@ -538,7 +538,7 @@ async def test_fd_closed_survives_close_error_construction_failure(
         op = uring.Operation.close(fd)
         closing = None
         original_submit = context._submit_op
-        original_wait = context._wait_completion
+        original_wait = uring.wait_completion
         failure = MemoryError("constructing CloseError after CLOSE CQE")
 
         def observed_submit(op, future):
@@ -556,7 +556,7 @@ async def test_fd_closed_survives_close_error_construction_failure(
         with patch.object(
             context, "_submit_op", side_effect=observed_submit,
         ), patch.object(
-            context, "_wait_completion", side_effect=failed_after_close,
+            uring, "wait_completion", failed_after_close,
         ), patch.object(
             uring, "CloseError", side_effect=failure,
         ), pytest.raises(MemoryError) as caught:
@@ -719,16 +719,21 @@ async def test_adapter_failure_after_cqe_reports_release(
             if op.closes_file:
                 self.close_operation = op
 
-        async def _wait_completion(self, future):
-            cancelled = await super()._wait_completion(future)
-            operation = self.close_operation
-            if operation is not None and operation.completed:
-                raise failure
-            return cancelled
+    original_wait = uring.wait_completion
+
+    async def fail_after_close(future):
+        cancelled = await original_wait(future)
+        operation = context.close_operation
+        if operation is not None and operation.completed:
+            raise failure
+        return cancelled
 
     async with FailAfterCompletion(sqpoll=False) as context:
         fd = await context.open(tmp_path / "file", os.O_CREAT | os.O_RDWR)
-        with pytest.raises(CloseError) as caught:
+        with (
+            patch.object(uring, "wait_completion", fail_after_close),
+            pytest.raises(CloseError) as caught,
+        ):
             await context.close_file(fd)
         assert caught.value.fd_closed is True
         assert caught.value.errno == expected_errno

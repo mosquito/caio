@@ -1,5 +1,6 @@
 import abc
 import asyncio
+import os
 import typing
 from functools import partial
 
@@ -7,6 +8,28 @@ from . import abstract
 
 ContextType = type[abstract.AbstractContext]
 OperationType = type[abstract.AbstractOperation]
+FilePath = str | bytes | os.PathLike[str] | os.PathLike[bytes]
+
+
+async def wait_completion(
+    future: asyncio.Future,
+) -> asyncio.CancelledError | None:
+    """Wait for the future to finish, even if the caller cancels the task.
+
+    Return the first cancellation request or None. If the future fails
+    or is cancelled, raise its exception. Read the value with future.result().
+    """
+    cancelled = None
+    while not future.done():
+        try:
+            await asyncio.shield(future)
+        except asyncio.CancelledError as error:
+            if future.cancelled():
+                raise
+            if cancelled is None:
+                cancelled = error
+    future.result()
+    return cancelled
 
 
 class AsyncioContextBase(abc.ABC):
@@ -23,6 +46,8 @@ class AsyncioContextBase(abc.ABC):
         # _submit_op/_on_submitted overrides) - it's a no-op elsewhere.
         self.deferred = deferred
         self.semaphore = asyncio.BoundedSemaphore(max_requests)
+        self._closed = False
+        self._filesystem_operations = 0
         self.context = self._create_context(max_requests, **kwargs)
 
     def _create_context(self, max_requests, **kwargs):
@@ -38,7 +63,12 @@ class AsyncioContextBase(abc.ABC):
         self.close()
 
     def close(self):
+        if self._closed:
+            return
+        if self._filesystem_operations:
+            raise RuntimeError("cannot close context with outstanding filesystem operations")
         self._destroy_context()
+        self._closed = True
 
     async def submit(self, op):
         if not isinstance(op, self.OPERATION_CLASS):
@@ -107,3 +137,47 @@ class AsyncioContextBase(abc.ABC):
 
     def fdsync(self, fd: int) -> typing.Awaitable:
         return self.submit(self.OPERATION_CLASS.fdsync(fd))
+
+    async def _acquire_file_slot(self, *, closing=False):
+        if self._closed:
+            raise RuntimeError("context is closed")
+        self._filesystem_operations += 1
+        try:
+            if closing:
+                # Once close starts, cancellation must not leave the fd open.
+                admission = self.loop.create_task(self.semaphore.acquire())
+                return await wait_completion(admission)
+            await self.semaphore.acquire()
+        except BaseException as error:
+            self._filesystem_operations -= 1
+            if closing and isinstance(error, Exception):
+                raise abstract.CloseError(error, fd_closed=False) from error
+            raise
+
+    def _release_file_slot(self, future=None):
+        try:
+            self.semaphore.release()
+        finally:
+            self._filesystem_operations -= 1
+
+    @abc.abstractmethod
+    async def open(self, path: FilePath, flags: int, mode: int = 0o666) -> int:
+        """Return a non-inheritable descriptor. Close it if the caller cancels."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    async def close_file(self, fd: int) -> None:
+        """Wait for close to finish before reporting cancellation."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    async def stat(
+        self, path_or_fd: FilePath | int, *, follow_symlinks: bool = True,
+    ) -> os.stat_result:
+        """Return the file status for a path or descriptor."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    async def truncate(self, fd: int, length: int = 0) -> None:
+        """Set the file size in bytes."""
+        raise NotImplementedError

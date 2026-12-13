@@ -472,7 +472,39 @@ static PyMemberDef AIOContext_members[] = {
     {NULL}  /* Sentinel */
 };
 
+static void file_worker(void *arg) {
+    PyGILState_STATE state = PyGILState_Ensure();
+    PyObject *callback = arg;
+    PyObject *result = PyObject_CallNoArgs(callback);
+    if (result == NULL) {
+        PyErr_WriteUnraisable(callback);
+    } else {
+        Py_DECREF(result);
+    }
+    Py_DECREF(callback);
+    PyGILState_Release(state);
+}
+
+static PyObject *AIOContext_submit_file(AIOContext *self, PyObject *callback) {
+    int result;
+    if (!PyCallable_Check(callback)) {
+        PyErr_SetString(PyExc_TypeError, "Expected a callable");
+        return NULL;
+    }
+    Py_INCREF(callback);
+    CAIO_BEGIN_CRITICAL_SECTION(self);
+    result = self->pool == NULL ? threadpool_shutdown :
+        threadpool_add(self->pool, file_worker, callback, 0);
+    CAIO_END_CRITICAL_SECTION();
+    if (process_pool_error(result) < 0) {
+        Py_DECREF(callback);
+        return NULL;
+    }
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef AIOContext_methods[] = {
+    {"_submit_file", (PyCFunction) AIOContext_submit_file, METH_O, NULL},
     {
         "submit",
         (PyCFunction) AIOContext_submit, METH_VARARGS,

@@ -4,12 +4,11 @@ import os
 from functools import partial
 
 from .abstract import CloseError
-from .asyncio_base import AsyncioContextBase
+from .asyncio_base import AsyncioContextBase, FilePath, wait_completion
 from .linux_uring import FTRUNCATE_SUPPORTED, SQPOLL_ALLOWED, Context, Operation
 
 
 class AsyncioContext(AsyncioContextBase):
-    FILE_OPERATIONS_VERSION = 1
     OPERATION_CLASS = Operation
     CONTEXT_CLASS = Context
 
@@ -22,8 +21,6 @@ class AsyncioContext(AsyncioContextBase):
         self.loop.add_reader(context.fileno, self._on_read_event)
         self._flush_scheduled = False
         self._flush_handle = None
-        self._closed = False
-        self._filesystem_operations = 0
         return context
 
     def _on_done(self, future, result):
@@ -32,14 +29,9 @@ class AsyncioContext(AsyncioContextBase):
         future.set_result(True)
 
     def _destroy_context(self):
-        if self._closed:
-            return
-        if self._filesystem_operations:
-            raise RuntimeError("cannot close context with outstanding filesystem operations")
         fd = self.context.fileno
         self.context.close()
         self.loop.remove_reader(fd)
-        self._closed = True
         if self._flush_handle is not None:
             self._flush_handle.cancel()
             self._flush_handle = None
@@ -51,20 +43,6 @@ class AsyncioContext(AsyncioContextBase):
         if isinstance(op, Operation) and op.is_filesystem:
             return await self._submit_filesystem(op)
         return await super().submit(op)
-
-    async def _wait_completion(self, future):
-        """Wait for true completion without cancelling its future, even on repeated cancel()."""
-        cancelled = None
-        while not future.done():
-            try:
-                await asyncio.shield(future)
-            except asyncio.CancelledError as error:
-                if future.cancelled():
-                    raise
-                if cancelled is None:
-                    cancelled = error
-        future.result()
-        return cancelled
 
     def _start_filesystem(self, op, future):
         op.set_callback(partial(self._on_done, future))
@@ -99,24 +77,14 @@ class AsyncioContext(AsyncioContextBase):
         ambiguous once close_file's coroutine has started. CQE errors take
         precedence over cancellation and are never silently retried.
         """
-        self._filesystem_operations += 1
-        admitted = False
+        cancelled = await self._acquire_file_slot(closing=op.closes_file)
         future = None
         active_op = op
         try:
-            cancelled = None
-            if op.closes_file:
-                admission = self.loop.create_task(self.semaphore.acquire())
-                cancelled = await self._wait_completion(admission)
-            else:
-                await self.semaphore.acquire()
-            admitted = True
-            if self._closed:
-                raise RuntimeError("context is closed")
             future = self.loop.create_future()
             self._start_filesystem(op, future)
             self._flush_filesystem()
-            completion_cancel = await self._wait_completion(future)
+            completion_cancel = await wait_completion(future)
             cancelled = cancelled or completion_cancel
             if cancelled is not None and op.opens_file and op.error == 0:
                 cleanup = Operation.close(op.result)
@@ -124,7 +92,7 @@ class AsyncioContext(AsyncioContextBase):
                 active_op = cleanup
                 self._start_open_cleanup(op, cleanup, future)
                 self._flush_filesystem()
-                await self._wait_completion(future)
+                await wait_completion(future)
                 cleanup.get_value()
                 raise cancelled
             value = op.get_value()
@@ -137,32 +105,17 @@ class AsyncioContext(AsyncioContextBase):
             fd_closed = active_op.fd_closed
             if isinstance(error, asyncio.CancelledError) and fd_closed is True:
                 raise
-            if isinstance(error, OSError):
-                close_error = error
-            else:
-                error_number = errno.ENOMEM if isinstance(error, MemoryError) else errno.EIO
-                close_error = OSError(error_number, type(error).__name__)
-            raise CloseError(close_error, fd_closed=fd_closed) from error
+            raise CloseError(error, fd_closed=fd_closed) from error
         finally:
-            if admitted and active_op.submitted and future is not None and not future.done():
+            if future is not None and not future.done() and active_op.submitted:
                 # A fatal flush failure cannot retire a published SQE. Keep
                 # admission and the context alive until its real CQE arrives.
-                future.add_done_callback(self._release_filesystem_slot)
+                future.add_done_callback(self._release_file_slot)
             else:
-                try:
-                    if admitted:
-                        self.semaphore.release()
-                finally:
-                    self._filesystem_operations -= 1
-
-    def _release_filesystem_slot(self, future):
-        try:
-            self.semaphore.release()
-        finally:
-            self._filesystem_operations -= 1
+                self._release_file_slot()
 
     async def open(
-        self, path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        self, path: FilePath,
         flags: int, mode: int = 0o666,
     ) -> int:
         """Return a non-inheritable fd owned by the caller; cancelled opens cannot leak it."""
@@ -181,7 +134,7 @@ class AsyncioContext(AsyncioContextBase):
         await self.submit(Operation.close(fd))
 
     async def stat(
-        self, path_or_fd: str | bytes | os.PathLike[str] | os.PathLike[bytes] | int,
+        self, path_or_fd: FilePath | int,
         *, follow_symlinks: bool = True,
     ) -> os.stat_result:
         if isinstance(path_or_fd, int):
@@ -201,44 +154,41 @@ class AsyncioContext(AsyncioContextBase):
             await self.submit(Operation.ftruncate(fd, length))
             return
 
-        async with self.semaphore:
-            if self._closed:
-                raise RuntimeError("context is closed")
-            self._filesystem_operations += 1
-            try:
-                future = self.loop.run_in_executor(None, os.ftruncate, fd, length)
-                cancelled = await self._wait_completion(future)
-                if cancelled is not None:
-                    raise cancelled
-            finally:
-                self._filesystem_operations -= 1
+        await self._acquire_file_slot()
+        try:
+            future = self.loop.run_in_executor(None, os.ftruncate, fd, length)
+            cancelled = await wait_completion(future)
+            if cancelled is not None:
+                raise cancelled
+        finally:
+            self._release_file_slot()
 
     async def mkdir(
-        self, path: str | bytes | os.PathLike[str] | os.PathLike[bytes], mode: int = 0o777,
+        self, path: FilePath, mode: int = 0o777,
     ) -> None:
         await self.submit(Operation.mkdirat(path, mode))
 
-    async def unlink(self, path: str | bytes | os.PathLike[str] | os.PathLike[bytes]) -> None:
+    async def unlink(self, path: FilePath) -> None:
         await self.submit(Operation.unlinkat(path))
 
-    async def rmdir(self, path: str | bytes | os.PathLike[str] | os.PathLike[bytes]) -> None:
+    async def rmdir(self, path: FilePath) -> None:
         await self.submit(Operation.unlinkat(path, flags=0x200))  # AT_REMOVEDIR
 
     async def rename(
-        self, src: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-        dst: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        self, src: FilePath,
+        dst: FilePath,
     ) -> None:
         await self.submit(Operation.renameat(src, dst))
 
     async def link(
-        self, src: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-        dst: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        self, src: FilePath,
+        dst: FilePath,
     ) -> None:
         await self.submit(Operation.linkat(src, dst))
 
     async def symlink(
-        self, src: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-        dst: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        self, src: FilePath,
+        dst: FilePath,
     ) -> None:
         await self.submit(Operation.symlinkat(src, dst))
 

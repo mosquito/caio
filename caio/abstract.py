@@ -1,21 +1,21 @@
 import abc
+import errno
 from collections.abc import Callable
 from typing import Any
 
 
 class CloseError(OSError):
-    """A failed native close with an explicit descriptor-ownership outcome.
+    """Report the status of the descriptor after a close failure.
 
-    fd_closed=False means no close SQE was accepted. True confirms a
-    successful close CQE before an adapter failure. None means a CQE or
-    submission failure cannot prove whether Linux released the fd: owners
-    must discard the numeric fd, never retry it, and surface the error.
-    Owners that must know the outcome even if this exception cannot be
-    allocated should submit their own Operation.close(fd) and read its
-    fd_closed attribute.
+    False means that the backend rejected the request. The caller still
+    owns the descriptor. True means that the descriptor is closed.
+    None means that the result is unknown. Never retry in this case.
     """
 
-    def __init__(self, error: OSError, *, fd_closed: bool | None):
+    def __init__(self, error: BaseException, *, fd_closed: bool | None):
+        if not isinstance(error, OSError):
+            number = errno.ENOMEM if isinstance(error, MemoryError) else errno.EIO
+            error = OSError(number, type(error).__name__)
         super().__init__(*error.args)
         self.fd_closed = fd_closed
 

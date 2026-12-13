@@ -1,11 +1,27 @@
 import asyncio
 import hashlib
 import os
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import aiomisc
 import pytest
 from conftest import import_backend_or_skip
+
+
+@aiomisc.timeout(5)
+async def test_linux_aio_interrupted_read_yields_to_loop():
+    linux = import_backend_or_skip("caio.linux_aio_asyncio")
+    async with linux.AsyncioContext() as context:
+        with patch.object(context, "context") as backend:
+            process = backend.process_events
+            process.side_effect = [InterruptedError(), InterruptedError(), 1, 0]
+            context._on_read_event()
+            assert process.call_count == 1
+            await asyncio.sleep(0)
+            assert process.call_count == 2
+            await asyncio.sleep(0)
+            assert process.call_count == 4
+            backend.poll.assert_called_once_with()
 
 
 @aiomisc.timeout(5)

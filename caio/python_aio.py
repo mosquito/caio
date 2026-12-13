@@ -251,6 +251,9 @@ class Context(AbstractContext):
         """
         return 0
 
+    def _submit_file(self, callback: Callable[[], None]) -> None:
+        self.pool.apply_async(callback)
+
     def close(self):
         if self._state != ContextState.OPEN:
             return
