@@ -19,13 +19,39 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - run: uv sync
       - name: Run lint
         if: matrix.check == 'lint'
-        run: uv run --with ruff ruff check caio tests
+        run: uv run --no-project --with ruff ruff check caio tests
       - name: Run mypy
         if: matrix.check == 'mypy'
-        run: uv run --with mypy mypy --allow-untyped-calls --allow-untyped-defs --allow-untyped-decorators caio
+        run: uv run --no-project --with mypy mypy --allow-untyped-calls --allow-untyped-defs --allow-untyped-decorators caio
+
+  rust:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked -- -D warnings
+
+  distribution:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: uv build --python 3.14
+      - run: uv run --no-project --python 3.14 --with dist/*.whl python -I -c "import caio._native, caio.thread_aio"
+
+  wheels:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/wheels.yml
 
   tests:
     needs: lint
@@ -35,67 +61,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - python: "3.10"
-            os: ubuntu-latest
-          - python: "3.11"
-            os: ubuntu-latest
-          - python: "3.12"
-            os: ubuntu-latest
-          - python: "3.13"
-            os: ubuntu-latest
-          - python: "3.14"
-            os: ubuntu-latest
-          - python: "3.15"
-            os: ubuntu-latest
-          # Fresh build under a free-threaded interpreter. None of the C
-          # extensions declare Py_mod_gil yet, so importing one re-enables
-          # the GIL by default - PYTHON_GIL=0 below keeps it off anyway so
-          # the suite actually exercises real no-GIL concurrency (their
-          # thread-safety is what tests/test_free_threading.py checks).
-          - python: "3.13t"
-            os: ubuntu-latest
-            free_threaded: true
-          - python: "3.14t"
-            os: ubuntu-latest
-            free_threaded: true
-          - python: "3.15t"
-            os: ubuntu-latest
-            free_threaded: true
-          - python: "3.10"
-            os: windows-latest
-          - python: "3.11"
-            os: windows-latest
-          - python: "3.13"
-            os: windows-latest
-          - python: "3.14"
-            os: windows-latest
-          - python: "3.15"
-            os: windows-latest
-          - python: "3.10"
-            os: macos-latest
-          - python: "3.11"
-            os: macos-latest
-          - python: "3.12"
-            os: macos-latest
-          - python: "3.13"
-            os: macos-latest
-          - python: "3.14"
-            os: macos-latest
-          - python: "3.15"
-            os: macos-latest
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "${{ matrix.python }}"
-      - run: uv sync --extra develop
+      - uses: dtolnay/rust-toolchain@stable
+      - run: uv sync --locked --extra develop
+      - name: Check native imports
+        run: uv run python -c "import caio._native, caio.thread_aio"
+      - name: Check IOCP
+        if: runner.os == 'Windows'
+        run: uv run python -c "import caio.windows_iocp"
       - name: Run tests
-        run: uv run pytest --cov --cov-report=term-missing -sv tests
+        run: uv run --extra develop pytest --cov --cov-report=term-missing -sv tests
         env:
           COVERAGE_FILE: coverage.data
           FORCE_COLOR: 1
-          PYTHON_GIL: ${{ matrix.free_threaded && '0' || '' }}
       - uses: actions/upload-artifact@v4
         with:
           name: coverage-${{ matrix.os }}-${{ matrix.python }}
@@ -104,31 +88,25 @@ jobs:
           overwrite: true
           retention-days: 7
 
-  # Builds normally under a regular interpreter, then runs the suite through
-  # a free-threaded one of the same X.Y against that same install. The
-  # compiled extensions' SOABI won't match the free-threaded interpreter, so
-  # they simply fail to import (same ImportError path as any unsupported
-  # platform) - only python_aio ends up available, and unlike the `tests`
-  # matrix's own free-threaded entries above, nothing gets the chance to
-  # re-enable the GIL first.
+  # Install metadata in the environment. Import the Python sources without a local extension.
   free-threaded-python-only:
     needs: lint
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.13", "3.14", "3.15"]
+        python: ["3.14", "3.15"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
-          python-version: "${{ matrix.python }}"
-      - run: uv sync --extra develop
-      - run: uv python install "${{ matrix.python }}t"
-      - name: Run tests under the free-threaded interpreter against this install
+          python-version: "${{ matrix.python }}t"
+      - uses: dtolnay/rust-toolchain@stable
+      - run: uv sync --locked --extra develop --no-editable
+      - name: Check the Python fallback without the native module
         run: |
-          FREE_THREADED_PYTHON="$(uv python find "${{ matrix.python }}t")"
-          PYTHONPATH="$(pwd)/.venv/lib/python${{ matrix.python }}/site-packages" "$FREE_THREADED_PYTHON" -m pytest -sv tests
+          uv run --no-sync python -c "import caio, sys; assert not sys._is_gil_enabled(); assert caio.variants == (caio.python_aio,)"
+          uv run --no-sync python -m pytest -sv tests
         env:
           FORCE_COLOR: 1
 
@@ -140,6 +118,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.14"
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v4
         with:
           pattern: coverage-*
