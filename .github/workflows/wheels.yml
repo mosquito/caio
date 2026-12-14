@@ -1,0 +1,69 @@
+name: Build and import wheels
+
+on:
+  workflow_call:
+
+jobs:
+  wheels-linux:
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        image: [manylinux_2_34, musllinux_1_2]
+        python: [cp310-cp310, cp311-cp311, cp312-cp312, cp313-cp313, cp314-cp314, cp314-cp314t, cp315-cp315, cp315-cp315t]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Set version from release tag
+        if: github.event_name == 'release'
+        run: uv version --frozen "${GITHUB_REF_NAME#v}"
+      # Run JavaScript actions on the host. Alpine on ARM64 cannot run them.
+      - name: Build and import the Linux wheel
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work \
+            quay.io/pypa/${{ matrix.image }}_${{ matrix.arch }} \
+            bash scripts/make-wheels.sh ${{ matrix.python }}
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'release'
+        with:
+          name: wheel-${{ matrix.image }}-${{ matrix.arch }}-${{ matrix.python }}
+          path: dist/*.whl
+          if-no-files-found: error
+      - uses: softprops/action-gh-release@v2
+        if: github.event_name == 'release'
+        with:
+          files: dist/*.whl
+
+  wheels-desktop:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "${{ matrix.python }}"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Set version from release tag
+        if: github.event_name == 'release'
+        shell: bash
+        run: uv version --frozen "${GITHUB_REF_NAME#v}"
+      - run: uv build --wheel --python "${{ matrix.python }}"
+      - name: Import the wheel
+        shell: bash
+        run: |
+          uv run --no-project --python "${{ matrix.python }}" --with dist/*.whl python -I -c 'import caio._native, caio.thread_aio'
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'release'
+        with:
+          name: wheel-${{ matrix.os }}-${{ matrix.python }}
+          path: dist/*.whl
+          if-no-files-found: error
+      - uses: softprops/action-gh-release@v2
+        if: github.event_name == 'release'
+        with:
+          files: dist/*.whl

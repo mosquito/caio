@@ -18,11 +18,11 @@ _O_BINARY = getattr(os, "O_BINARY", 0)
 
 
 def test_importing_caio_does_not_enable_gil():
-    """Every importable C backend must declare and support free threading."""
+    """Every importable native backend must declare and support free threading."""
     if not sysconfig.get_config_var("Py_GIL_DISABLED"):
         pytest.skip("not a free-threaded build")
     assert sys._is_gil_enabled() is False, (
-        "importing caio enabled the GIL; at least one C extension has not "
+        "importing caio enabled the GIL; at least one native extension has not "
         "declared free-threading support"
     )
 
@@ -501,7 +501,7 @@ def test_completed_operation_supports_concurrent_readers(
     ft_reads_per_thread,
     workers,
 ):
-    """C backends must safely return owned result references to all threads."""
+    """native backends must safely return owned result references to all threads."""
     _require_gil_disabled()
 
     payload = bytes(range(256)) * 16
@@ -543,87 +543,57 @@ def test_payload_access_is_safe_while_worker_publishes_completion(
     ft_completion_count,
     workers,
 ):
-    """Publishing ``done`` must not expose a buffer being cleared concurrently.
-
-    In thread_aio the worker used to release-store ``done = 1`` before
-    acquiring a Python thread state and clearing a completed write's
-    ``py_buffer``. A free-running reader could therefore pass the in-flight
-    check and Py_INCREF the same pointer while the worker Py_DECREFed it.
-    """
+    """Read each write buffer while the worker publishes the result."""
     _require_gil_disabled()
 
-    operation_count = ft_completion_count
-    observer_count = ft_observer_count
     path = tmp_path / "payload-completion-race.bin"
     fd = os.open(path, os.O_RDWR | os.O_CREAT | _O_BINARY, 0o600)
     context = pooled_backend.Context(
-        max_requests=operation_count + 1,
+        max_requests=ft_completion_count,
         pool_size=1,
     )
-
-    blocker_started = threading.Event()
-    blocker_release = threading.Event()
-    blocker = pooled_backend.Operation.fsync(fd)
-    blocker.set_callback(
-        lambda _result: (
-            blocker_started.set(),
-            blocker_release.wait(30),
-        ),
-    )
-    assert context.submit(blocker) == 1
-    assert blocker_started.wait(10), "worker did not enter blocker callback"
-
-    completed_count = [0]
-    completed_lock = threading.Lock()
-    all_completed = threading.Event()
-    operations = []
+    step = workers.barrier(ft_observer_count + 1)
 
     def on_done(_result):
-        # thread_aio publishes done before invoking this callback and clears
-        # the write buffer immediately after it returns. Yielding here makes
-        # observers repeatedly enter payload/get_value in that exact state
-        # and then overlap the buffer's ownership transition.
-        time.sleep(0.001)
-        with completed_lock:
-            completed_count[0] += 1
-            if completed_count[0] == operation_count:
-                all_completed.set()
+        # Start the next write and the next observation together.
+        try:
+            step.wait()
+        except threading.BrokenBarrierError:
+            # Cleanup can release the last callback after the observers exit.
+            return
 
-    for index in range(operation_count):
-        operation = pooled_backend.Operation.write(b"x", fd, index)
+    operations = []
+    for index in range(ft_completion_count):
+        operation = pooled_backend.Operation.write(
+            index.to_bytes(4, "little"), fd, index * 4,
+        )
         operation.set_callback(on_done)
         operations.append(operation)
 
-    assert context.submit(*operations) == operation_count
-
-    observer_start = workers.barrier(observer_count + 1)
-
     def observe():
-        observer_start.wait()
-        while not all_completed.is_set():
-            for operation in operations:
-                try:
-                    payload = operation.payload
-                    if payload is not None:
-                        bytes(payload)
-                except RuntimeError:
-                    pass
+        for index, operation in enumerate(operations):
+            try:
+                payload = operation.payload
+            except RuntimeError:
+                # The native worker still owns the buffer.
+                pass
+            else:
+                if payload is not None:
+                    assert bytes(payload) == index.to_bytes(4, "little")
 
-                try:
-                    operation.get_value()
-                except RuntimeError:
-                    pass
+            try:
+                operation.get_value()
+            except RuntimeError:
+                pass
+
+            step.wait()
+            assert operation.get_value() == 4
 
     try:
-        workers.start_many(observe, (() for _ in range(observer_count)))
-        observer_start.wait()
-        blocker_release.set()
-        assert all_completed.wait(30), "worker did not finish queued operations"
-        workers.join(timeout=10)
-
-        assert completed_count[0] == operation_count
+        assert context.submit(*operations) == ft_completion_count
+        workers.start_many(observe, (() for _ in range(ft_observer_count)))
+        workers.join()
     finally:
-        blocker_release.set()
         workers.close()
         _close_contexts((context,))
         os.close(fd)

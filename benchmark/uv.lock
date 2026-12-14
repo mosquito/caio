@@ -18,7 +18,6 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'develop'" },
     { name = "pytest-cov", marker = "extra == 'develop'" },
     { name = "pytest-rerunfailures", marker = "extra == 'develop'" },
-    { name = "setuptools", marker = "extra == 'develop'" },
 ]
 provides-extras = ["develop"]
 

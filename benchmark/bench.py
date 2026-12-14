@@ -4,8 +4,8 @@ caio benchmark — latency distribution & throughput.
 
 Two orthogonal sweeps for each backend:
 
-  1. concurrency sweep  — fix chunk=16 KB, vary in-flight ops: 1…512
-  2. chunk-size sweep   — fix concurrency=64, vary chunk: 4 KB…1 MB
+  1. Use 16 KiB blocks and 1 to 4096 concurrent operations.
+  2. Use 64 concurrent operations and blocks from 4 KiB to 4 MiB.
 
 Metrics per cell: ops/s · MB/s · mean · p50 · p95 · p99 · p999  (ms)
 
@@ -41,6 +41,7 @@ CHUNK_SWEEP_SIZES  = [4 * 1024, 16 * 1024, 64 * 1024, 256 * 1024, 1024 * 1024, 4
 BACKENDS = [
     ("linux_uring", "caio.linux_uring_asyncio", "AsyncioContext"),
     ("linux_aio",   "caio.linux_aio_asyncio",   "AsyncioContext"),
+    ("windows_iocp", "caio.windows_iocp_asyncio", "AsyncioContext"),
     ("thread_aio",  "caio.thread_aio_asyncio",  "AsyncioContext"),
     ("python_aio",  "caio.python_aio_asyncio",  "AsyncioContext"),
 ]
@@ -176,24 +177,17 @@ async def run(
         await op_fn(ctx)
         return time.perf_counter() - t
 
-    async def untimed() -> float:
+    async def untimed() -> None:
         await op_fn(ctx)
-        return 0.0
-
-    sampled: set = set()      # tasks whose result is a real latency
-    _perf_counter = time.perf_counter
 
     async def _drain(pending, collect=None):
         done, pending = await asyncio.wait(
             pending, return_when=asyncio.FIRST_COMPLETED,
         )
-        if collect is not None:
-            for task in done:
-                if task in sampled:
-                    collect.append(task.result())
-                    sampled.discard(task)
-        else:
-            sampled.difference_update(done)
+        for task in done:
+            elapsed = task.result()
+            if collect is not None and elapsed is not None:
+                collect.append(elapsed)
         return pending
 
     # Warmup — sliding window, discard results
@@ -215,19 +209,18 @@ async def run(
     pending = set()
     idx = 0
 
-    t0 = _perf_counter()
+    t0 = time.perf_counter()
     while idx < n or pending:
         while len(pending) < concurrency and idx < n:
             if sample_mask[idx]:
                 task = asyncio.create_task(timed())
-                sampled.add(task)
             else:
                 task = asyncio.create_task(untimed())
             pending.add(task)
             idx += 1
         if pending:
             pending = await _drain(pending, latencies)
-    wall = _perf_counter() - t0
+    wall = time.perf_counter() - t0
 
     return latencies, wall
 

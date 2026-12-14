@@ -1,17 +1,34 @@
-Python wrapper for AIO
-======================
+caio
+====
 
-Python bindings for async file I/O on Linux and a pure-Python/thread fallback
-for other platforms.
+caio provides asynchronous file I/O for Python 3.10 and later. It has an
+asyncio interface and a low-level interface for operations and callbacks.
+The Python backend can run without a native extension.
 
-Three backends are available:
+Install caio
+------------
 
-| Backend         | Kernel | Notes                                                      |
-|-----------------|--------|------------------------------------------------------------|
-| `linux_uring`   | ≥ 5.6  | io_uring - shared ring buffers, zero-syscall completions   |
-| `linux_aio`     | ≥ 4.18 | kernel AIO (`io_submit` / `io_getevents`), `O_DIRECT` only |
-| `thread_aio`    | any    | pthreads pool, portable                                    |
-| `python_aio`    | any    | pure Python, no C extension required                       |
+```sh
+python -m pip install caio
+```
+
+Rust implementation
+-------------------
+
+One Rust extension replaces the C extensions. Existing asyncio imports still work. Windows now uses IOCP by default. Only source builds require Rust 1.85 or later and Cargo.
+
+See the [comparison of aiofile, aiofiles, aiomisc.io and the standard library](https://github.com/mosquito/caio/blob/master/benchmark/README.md#compare-python-file-libraries).
+
+Backends
+--------
+
+| Backend | Platform | File I/O |
+|---------|----------|----------|
+| `linux_uring` | Linux 5.6 or later | io_uring with optional SQPOLL |
+| `linux_aio` | Linux | Kernel AIO with `io_submit` and `io_getevents` |
+| `windows_iocp` | Windows | Overlapped I/O with a completion port |
+| `thread_aio` | Unix and Windows | Rust worker threads |
+| `python_aio` | All | Python worker threads, no native extension required |
 
 Example
 -------
@@ -42,13 +59,14 @@ async def main():
 asyncio.run(main())
 ```
 
-All four asyncio backends support `open`, `stat`, `truncate`, and `close_file`.
+All asyncio backends support `open`, `stat`, `truncate`, and `close_file`.
 Use a path or a file descriptor with `stat`. Use `close_file(fd)` to close
 a descriptor. Use `close()` to stop the context.
 
-The thread backends use their own pools for these operations.
-`linux_aio` uses the event loop executor. `linux_uring` uses the executor
-only for `truncate` if the kernel does not confirm support for that operation.
+The thread backends use their own pools for these four operations.
+`linux_aio` and `windows_iocp` use the event loop executor.
+`linux_uring` uses the executor for `truncate` only if the kernel does
+not confirm support for that operation.
 
 If you cancel an open request, caio closes any descriptor that it receives.
 Once `close_file` starts, it waits for the result before it reports cancellation.
@@ -65,18 +83,21 @@ Selecting a backend
 -------------------
 
 `from caio import AsyncioContext` picks the best available backend automatically
-(`linux_uring` → `linux_aio` → `thread_aio` → `python_aio`).
+in this order. On Linux, caio tries `linux_uring` and then `linux_aio`.
+On Windows, caio tries `windows_iocp`. The two fallback backends are
+`thread_aio` and `python_aio`, in that order.
 
-To force a specific backend use the `CAIO_IMPL` environment variable:
+Set `CAIO_IMPL` before you import caio to select a backend.
 
 ```bash
 CAIO_IMPL=uring   python my_app.py   # linux_uring
 CAIO_IMPL=linux   python my_app.py   # linux_aio
+CAIO_IMPL=iocp    python my_app.py   # windows_iocp
 CAIO_IMPL=thread  python my_app.py   # thread_aio
 CAIO_IMPL=python  python my_app.py   # python_aio
 ```
 
-Or import a backend directly:
+You can also import a backend directly.
 
 ```python
 # io_uring (Linux ≥ 5.6)
@@ -85,40 +106,60 @@ from caio.linux_uring_asyncio import AsyncioContext
 # kernel AIO (Linux ≥ 4.18)
 from caio.linux_aio_asyncio import AsyncioContext
 
+# Windows completion port
+from caio.windows_iocp_asyncio import AsyncioContext
+
 # thread pool
 from caio.thread_aio_asyncio import AsyncioContext
 ```
 
 A `default_implementation` file placed next to `caio/__init__.py` (useful for
-distro package maintainers) may contain one of `uring`, `linux`, `thread`, or
+distro package maintainers) may contain one of `uring`, `linux`, `iocp`, `thread`, or
 `python` on its first non-comment line.
+
+Windows file handles
+--------------------
+
+`windows_iocp` submits reads and writes with `ReadFile` and `WriteFile`.
+One thread per context receives completion packets. This thread also
+runs `fsync` and `fdsync`. A slow flush can delay other callbacks.
+
+Both native Windows backends use `ReOpenFile` for reads and writes.
+IOCP can share a handle between concurrent requests for the same file.
+This keeps the file position of the original descriptor unchanged.
+The file must permit shared access. The system can reject a request
+if another handle prevents the file from opening again.
 
 Troubleshooting
 ---------------
 
-### io_uring blocked by seccomp
+### A backend is missing
 
-Containers (Docker, Podman, Kubernetes) often block io_uring via a seccomp
-filter. The import will raise `ImportError` with a diagnostic message if
-`io_uring_setup(2)` returns `ENOSYS`.
+The Linux backends check kernel support at import time. A container or
+a system policy can prevent the creation of a ring. Check the available
+backends and the current selection in the same environment as the application.
 
-Fix:
-
-```bash
-# Docker / Podman
-docker run --security-opt seccomp=unconfined ...
-
-# Kubernetes
-securityContext:
-  seccompProfile:
-    type: Unconfined
+```sh
+python -c "import caio; print(caio.variants, caio.preferred)"
 ```
 
-### linux_aio compatibility
+If a requested backend is unavailable, caio issues a warning and uses
+the default. A direct import of an unavailable backend raises `ImportError`.
+If the file system does not support a kernel operation, select a thread
+backend before you start the application.
 
-`linux_aio` requires kernel ≥ 4.18 and a compatible filesystem.  If it does
-not work in your environment you can fall back to `thread` or `python`:
-
-```bash
+```sh
 CAIO_IMPL=thread python my_app.py
+CAIO_IMPL=python python my_app.py
 ```
+
+Backend performance
+-------------------
+
+These [benchmarks](https://github.com/mosquito/caio/blob/master/benchmark/README.md#compare-caio-backends)
+compare 1 and 64 concurrent requests with 16 KiB blocks on Linux tmpfs.
+They measure cached I/O. Writes do not include a sync.
+
+![Backend throughput and write speedup with the GIL](https://media.githubusercontent.com/media/mosquito/caio/master/benchmark/results/backend_comparison_gil.png)
+
+![Backend throughput and write speedup without the GIL](https://media.githubusercontent.com/media/mosquito/caio/master/benchmark/results/backend_comparison_nogil.png)

@@ -3,6 +3,7 @@ import os
 import sys
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from enum import IntEnum, unique
 from multiprocessing.pool import ThreadPool
 from threading import Lock, RLock
@@ -32,6 +33,30 @@ class ContextState(IntEnum):
     CLOSED = 2
 
 
+class _WindowsPool(ThreadPoolExecutor):
+    """Avoid concurrent writes to the shutdown pipe in multiprocessing.pool."""
+
+    def apply_async(self, func, args=(), callback=None, error_callback=None):
+        def run():
+            try:
+                result = func(*args)
+            except BaseException as error:
+                if error_callback is None:
+                    raise
+                error_callback(error)
+            else:
+                if callback is not None:
+                    callback(result)
+
+        self.submit(run)
+
+    def close(self):
+        self.shutdown(wait=False)
+
+    def join(self):
+        self.shutdown()
+
+
 class Context(AbstractContext):
     """
     python aio context implementation
@@ -57,7 +82,7 @@ class Context(AbstractContext):
             )
 
         self.__max_requests = max_requests
-        self.pool = ThreadPool(pool_size)
+        self.pool = _WindowsPool(pool_size) if sys.platform == "win32" else ThreadPool(pool_size)
         self._in_progress = 0
         self._lock = Lock()
         self._state = ContextState.OPEN
@@ -72,14 +97,7 @@ class Context(AbstractContext):
 
     @staticmethod
     def _invoke_callback(operation: "Operation", value):
-        """
-        Calls ``operation``'s callback with ``value``, if one was set via
-        ``set_callback()``. A missing callback is a normal, expected case.
-        A raising callback must not escape - this runs on ThreadPool's
-        single internal result-handler thread, and an uncaught exception
-        there kills that thread, silently stalling every future
-        result/callback for the rest of this Context's lifetime.
-        """
+        """Report callback errors and let the worker continue."""
         with operation._lock:
             callback = operation.callback
         if callback is None:
@@ -111,27 +129,19 @@ class Context(AbstractContext):
             self._in_progress -= 1
 
     def _execute(self, operation: "Operation") -> bool:
-        """
-        Returns True if actually scheduled, False if skipped because
-        ``operation`` was already in progress - matches the other three
-        backends, which all silently skip (rather than raise on, or
-        dispatch twice) a resubmit of an Operation still in flight.
-        """
+        """Return False if this operation already has a worker."""
         handler = self._OP_MAP[operation.opcode]
 
-        # operation.in_progress is deliberately NOT reset on genuine
-        # completion below - one-shot forever once actually scheduled,
-        # matching all three native backends: a completed Operation must
-        # not be resubmittable, only a fresh one constructed for a retry.
+        # An operation stays claimed after completion. Use a new operation to retry.
         def on_error(exc):
-            self._release_slot()
             operation.exception = exc
             operation.written = 0
+            self._release_slot()
             self._invoke_callback(operation, None)
 
         def on_success(result):
-            self._release_slot()
             operation.written = result
+            self._release_slot()
             self._invoke_callback(operation, result)
 
         # operation.in_progress is the Operation's own lock, not this
@@ -190,17 +200,20 @@ class Context(AbstractContext):
                     lock = self._locks[fd] = RLock()
                 return lock
 
-        def __pread(self, fd, size, offset):
+        def __positioned(self, func, fd, arg, offset):
             with self.__fd_lock(fd):
-                os.lseek(fd, 0, os.SEEK_SET)
+                position = os.lseek(fd, 0, os.SEEK_CUR)
                 os.lseek(fd, offset, os.SEEK_SET)
-                return os.read(fd, size)
+                try:
+                    return func(fd, arg)
+                finally:
+                    os.lseek(fd, position, os.SEEK_SET)
 
-        def __pwrite(self, fd, bytes, offset):
-            with self.__fd_lock(fd):
-                os.lseek(fd, 0, os.SEEK_SET)
-                os.lseek(fd, offset, os.SEEK_SET)
-                return os.write(fd, bytes)
+        def __pread(self, fd, size, offset):
+            return self.__positioned(os.read, fd, size, offset)
+
+        def __pwrite(self, fd, data, offset):
+            return self.__positioned(os.write, fd, data, offset)
 
     def _handle_read(self, operation: "Operation"):
         # Stored directly, not copied through a BytesIO - pread() already

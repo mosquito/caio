@@ -15,13 +15,12 @@ import pathlib
 import subprocess
 import sys
 
-BACKENDS = ["linux_uring", "linux_aio", "thread_aio", "python_aio"]
+import caio
+
+BACKENDS = [module.__name__.split(".")[-1] for module in caio.variants]
 
 RESULTS_DIR = pathlib.Path(os.environ.get("CAIO_RESULTS", "/tmp/results"))
-DATA_DIR    = pathlib.Path(os.environ.get("CAIO_BENCH_DATA", "/tmp/caio-bench"))
 BENCH       = pathlib.Path(__file__).parent / "bench.py"
-
-env = os.environ.copy()
 
 CSV_COLUMNS = [
     "backend",
@@ -40,14 +39,10 @@ def run_backend(name: str):
     print(f"  backend: {name}", flush=True)
     print(f"{'━' * 80}", flush=True)
 
-    proc = subprocess.run(
+    subprocess.run(
         [sys.executable, str(BENCH), "--backend", name],
-        env=env,
-        cwd=BENCH.parent,
+        check=True,
     )
-
-    if proc.returncode != 0:
-        print(f"[!] {name} exited with code {proc.returncode}", flush=True)
 
 
 def merge_results():
@@ -56,17 +51,10 @@ def merge_results():
     rows: list[dict[str, str]] = []
 
     def collect(path: pathlib.Path):
-        if not path.exists():
-            return
         with path.open(newline="") as fp:
             reader = csv.DictReader(fp)
             if reader.fieldnames != CSV_COLUMNS:
-                print(
-                    f"[!] {path}: incompatible CSV header "
-                    f"{reader.fieldnames!r}; expected {CSV_COLUMNS!r}",
-                    flush=True,
-                )
-                return
+                raise ValueError(f"{path} has an incompatible CSV header")
             rows.extend(reader)
 
     for name in BACKENDS:

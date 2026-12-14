@@ -7,6 +7,7 @@ Produces figures saved to CAIO_RESULTS dir (once per access pattern: rand/seq):
   chunk_sweep_throughput_{rand,seq}.png
   chunk_sweep_latency_{rand,seq}.png
   latency_histograms.png  (rand only)
+  backend_comparison_{gil,nogil}.png
 
 Usage:
   CAIO_RESULTS_GIL=/tmp/results-gil \
@@ -49,6 +50,7 @@ MODE_LABEL = ""
 BACKENDS = [
     "linux_uring",
     "linux_aio",
+    "windows_iocp",
     "thread_aio",
     "python_aio",
 ]
@@ -228,6 +230,58 @@ def _available(rows: list[Row]) -> list[str]:
     """Backends that actually appear in the CSV data."""
     present = {r["backend"] for r in rows}
     return [b for b in BACKENDS if b in present]
+
+
+def plot_backend_comparison(rows: list[Row]) -> None:
+    """Compare throughput at one and 64 concurrent requests."""
+    rows = [r for r in rows if r["sweep"].startswith("conc_sweep_")
+            and r["concurrency"] in ("1", "64")]
+    backends = _available(rows)
+    if not backends:
+        return
+    chunk, = {int(r["chunk_bytes"]) for r in rows}
+    fig = plt.figure(figsize=(12, 10), layout="constrained")
+    grid = fig.add_gridspec(3, 2, height_ratios=[1, 1, 0.8])
+    axes = grid[:2, :].subgridspec(2, 2).subplots(sharey=True)
+    fig.suptitle(_mode_title(f"caio throughput with {chunk / 1024:g} KiB blocks"),
+                 fontsize=16, fontweight="bold")
+    x = np.arange(len(backends))
+    rates = {}
+    for i, op in enumerate(("read", "write")):
+        for j, (pattern, label) in enumerate((("seq", "Sequential"), ("rand", "Random"))):
+            ax = axes[i, j]
+            data = group(rows, f"conc_sweep_{pattern}", op)
+            for depth, offset, color in ((1, -0.19, "#42628d"), (64, 0.19, "#008478")):
+                values = []
+                for backend in backends:
+                    cell = data[backend][depth]
+                    if not cell["n_ops"] or not cell["wall_s"]:
+                        raise ValueError(f"Missing {pattern} {op} for {backend} at {depth}")
+                    values.append(cell["n_ops"] / cell["wall_s"] * chunk / 2**20)
+                rates[pattern, op, depth] = np.array(values)
+                bars = ax.bar(x + offset, values, width=0.36, color=color,
+                              label="1 request" if depth == 1 else "64 requests")
+                ax.bar_label(bars, fmt="%.0f", padding=3, fontsize=9)
+            apply_style(ax, "", "MiB/s" if j == 0 else "", f"{label} {op}")
+            ax.set_xticks(x, backends)
+            ax.set_axisbelow(True)
+            ax.grid(False, axis="x")
+            ax.margins(y=0.23)
+            ax.legend(loc="upper right", ncol=2, fontsize=8, frameon=False)
+
+    ax = fig.add_subplot(grid[2, :])
+    speedup = rates["seq", "write", 64] / rates["seq", "write", 1]
+    bars = ax.bar(x, speedup, width=0.48,
+                  color=np.where(speedup >= 1, "#008478", "#c45130"))
+    ax.axhline(1, color="#475569", linestyle="--")
+    ax.bar_label(bars, fmt="%.2fx", padding=3)
+    apply_style(ax, "", "Throughput ratio", "Sequential write speedup with 64 requests vs. 1")
+    ax.set_xticks(x, backends)
+    ax.set_axisbelow(True)
+    ax.grid(False, axis="x")
+    ax.margins(y=0.18)
+    fig.savefig(_output_path("backend_comparison.png"), dpi=150)
+    plt.close(fig)
 
 
 # ── figure 1: concurrency sweep — throughput ──────────────────────────────────
@@ -545,6 +599,7 @@ def _render_mode(rows: list[Row], label: str, suffix: str) -> None:
     global MODE_LABEL, OUTPUT_SUFFIX
     MODE_LABEL = label
     OUTPUT_SUFFIX = suffix
+    plot_backend_comparison(rows)
     for access in ("rand", "seq"):
         plot_conc_throughput(rows, access)
         plot_conc_latency(rows, access)

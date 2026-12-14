@@ -100,11 +100,13 @@ async def test_close_error(async_context):
     assert caught.value.fd_closed is None
 
 
-@pytest.fixture(params=["thread_aio", "python_aio", "linux_aio"])
+@pytest.fixture(
+    params=["thread_aio", "python_aio", "linux_aio", "windows_iocp"],
+)
 async def worker_context(request, monkeypatch):
     backend = import_backend_or_skip(f"caio.{request.param}_asyncio")
     async with backend.AsyncioContext(max_requests=1) as context:
-        if request.param != "linux_aio":
+        if request.param in ("thread_aio", "python_aio"):
             def reject_executor(*args):
                 pytest.fail("The backend must use its own pool")
 
