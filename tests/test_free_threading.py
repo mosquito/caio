@@ -18,11 +18,11 @@ _O_BINARY = getattr(os, "O_BINARY", 0)
 
 
 def test_importing_caio_does_not_enable_gil():
-    """Every importable C backend must declare and support free threading."""
+    """Every importable native backend must declare and support free threading."""
     if not sysconfig.get_config_var("Py_GIL_DISABLED"):
         pytest.skip("not a free-threaded build")
     assert sys._is_gil_enabled() is False, (
-        "importing caio enabled the GIL; at least one C extension has not "
+        "importing caio enabled the GIL; at least one native extension has not "
         "declared free-threading support"
     )
 
@@ -501,7 +501,7 @@ def test_completed_operation_supports_concurrent_readers(
     ft_reads_per_thread,
     workers,
 ):
-    """C backends must safely return owned result references to all threads."""
+    """native backends must safely return owned result references to all threads."""
     _require_gil_disabled()
 
     payload = bytes(range(256)) * 16

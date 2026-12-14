@@ -1,5 +1,4 @@
 import os
-import platform
 import sys
 from subprocess import check_output
 
@@ -14,6 +13,8 @@ def implementation(request):
         return "uring"
     if request.param is caio.linux_aio:
         return "linux"
+    if request.param is caio.windows_iocp:
+        return "iocp"
     if request.param is caio.thread_aio:
         return "thread"
     if request.param is caio.python_aio:
@@ -22,15 +23,14 @@ def implementation(request):
     raise RuntimeError(f"Unknown variant {request.param!r}")
 
 
-@pytest.mark.skipif(platform.system() == 'Windows', reason="Windows skip")
 def test_env_selector(implementation):
     output = check_output(
         [
             sys.executable,
             "-c",
-            "import caio, inspect; print(caio.Context.__doc__)"
+            "import caio; print(caio.preferred.__name__)"
         ],
-        env={"CAIO_IMPL": implementation}
+        env={**os.environ, "CAIO_IMPL": implementation}
     ).decode()
 
     assert implementation in output, output
@@ -57,8 +57,9 @@ def test_file_selector(implementation_file):
         [
             sys.executable,
             "-c",
-            "import caio, inspect; print(caio.Context.__doc__)"
+            "import caio; print(caio.preferred.__name__)"
         ],
+        env={key: value for key, value in os.environ.items() if key != "CAIO_IMPL"},
     ).decode()
 
     assert implementation_file in output, output

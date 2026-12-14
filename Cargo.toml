@@ -1,0 +1,33 @@
+[package]
+name = "caio"
+version = "0.10.2"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+license = "Apache-2.0"
+description = "Native file I/O backends for caio"
+repository = "https://github.com/mosquito/caio"
+include = ["/src/**/*.rs", "/Cargo.lock", "/COPYING", "/README.md"]
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30.1", features = ["multiple-pymethods"] }
+libc = "0.2"
+crossbeam-channel = "0.5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7"
+
+[profile.release]
+lto = "thin"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Wdk_Foundation",
+] }

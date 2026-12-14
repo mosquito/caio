@@ -21,11 +21,13 @@
 Kernel version: `replace here to "uname -a" output`
 File system: `your file system`
 
-I have been produced this problem with implementations:
+Select the backends that have this problem.
 
- * [<!-- X -->] `export CAIO_IMPL=linux` - Native linux implementation
- * [<!-- X -->] `export CAIO_IMPL=thread` - Thread implementation
- * [<!-- X -->] `export CAIO_IMPL=python` - Pure Python implementation
+ * [ ] `CAIO_IMPL=uring` - Linux io_uring
+ * [ ] `CAIO_IMPL=linux` - Linux AIO
+ * [ ] `CAIO_IMPL=iocp` - Windows IOCP
+ * [ ] `CAIO_IMPL=thread` - Rust thread pool
+ * [ ] `CAIO_IMPL=python` - Python thread pool
 
 ## Additional info
 

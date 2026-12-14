@@ -1,7 +1,5 @@
 """
-Windows-specific behavior of thread_aio's CRT interop
-(src/thread_aio/platform_io.rs). Everything here is skipped outright on
-non-Windows platforms.
+Windows CRT tests for thread_aio.
 """
 import ctypes
 import os
@@ -12,19 +10,7 @@ import pytest
 
 
 def test_invalid_parameter_handler_is_not_process_wide(tmp_path):
-    """The MSVC CRT invalid-parameter handler thread_aio installs around
-    `_get_osfhandle` (needed so a closed/bogus fd raises a catchable
-    error instead of aborting the process) must be scoped to the calling
-    thread only, and restored immediately after - it must never replace
-    the process-*wide* handler, which could otherwise silently change CRT
-    error behavior for every other thread/extension in the process for as
-    long as caio is imported.
-
-    Installs a custom process-wide handler via ctypes first (simulating
-    "some other code in the process already set one up"), then runs a
-    normal thread_aio operation, then checks - still via ctypes - that the
-    process-wide handler slot is untouched.
-    """
+    """File operations must preserve the process-wide CRT error handler."""
     if sys.platform != "win32":
         pytest.skip("Windows-only (thread_aio's CRT invalid-parameter-handler path)")
 
@@ -36,9 +22,6 @@ def test_invalid_parameter_handler_is_not_process_wide(tmp_path):
     handler_t = ctypes.CFUNCTYPE(
         None, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_size_t,
     )
-    # The function lives in the modern Universal CRT (ucrtbase.dll), not the
-    # legacy msvcrt.dll - matching what the Rust side actually links against
-    # via a plain `extern "C"` declaration on current MSVC toolchains.
     ucrt = ctypes.CDLL("ucrtbase")
     ucrt._set_invalid_parameter_handler.restype = handler_t
     ucrt._set_invalid_parameter_handler.argtypes = [handler_t]

@@ -8,6 +8,7 @@ linux_uring have process_events/poll; only linux_uring also has flush),
 so most tests below are conditional on hasattr() rather than assuming a
 uniform API.
 """
+import errno
 import gc
 import os
 import re
@@ -18,7 +19,9 @@ import time
 import weakref
 
 import pytest
-from conftest import drain, import_backend_or_skip
+from conftest import drain, import_backend_or_skip, wait_until
+
+from caio import python_aio
 
 ABSURD_NBYTES = 2**62
 
@@ -298,42 +301,55 @@ def test_read_with_absurd_nbytes_raises_cleanly(backend):
 
 @pytest.mark.parametrize("op_count", [1, 4])
 def test_queue_full_does_not_crash(tmp_path, backend, op_count):
-    """Submitting far beyond a tiny max_requests must never hang or corrupt
-    state, but backends genuinely disagree on *how* they signal it:
+    """Keep the queue full until the backend rejects the next request."""
+    options = {}
+    if backend.__name__ in ("caio.thread_aio", "caio.python_aio"):
+        options["pool_size"] = 1
+    ctx = backend.Context(max_requests=op_count, **options)
+    entered = threading.Event()
+    release = threading.Event()
+    completed = []
 
-    - thread_aio, linux_uring, python_aio each track capacity themselves
-      (a queue/ring/counter checked before any work starts) and raise
-      immediately once it's exceeded.
-    - linux_aio's capacity is the kernel's own io_context depth. Since
-      writes to a regular buffered file usually complete synchronously
-      within io_submit() itself (Linux AIO doesn't provide real asynchrony
-      for buffered I/O on most filesystems), the "backlog" rarely builds
-      up enough to hit that limit - and even when it does, io_submit()'s
-      documented behavior is to return fewer than requested rather than
-      raise (matching the original C implementation, which just returns
-      that count as-is). So for linux_aio this only asserts the
-      submitted-count invariant, not an exception.
+    def pause(_result):
+        entered.set()
+        release.wait(10)
 
-    This test exists to make that difference explicit, not to force one
-    "correct" answer."""
-    with open(str(tmp_path / "temp.bin"), "wb+") as f:
-        fd = f.fileno()
-        ctx = backend.Context(max_requests=op_count)
-
-        ops = [
-            backend.Operation.write(b"x", fd, i)
-            for i in range(op_count * 64)
-        ]
-
+    with (tmp_path / "data").open("w+b", buffering=0) as file:
+        fd = file.fileno()
+        ops = [backend.Operation.write(b"x", fd, i) for i in range(op_count * 64)]
         if backend.__name__ == "caio.linux_aio":
+            # The kernel can accept a prefix or the full batch.
             submitted = ctx.submit(*ops)
             assert 0 <= submitted <= len(ops)
-        else:
-            with pytest.raises((OverflowError, RuntimeError, ValueError)):
-                ctx.submit(*ops)
+            assert drain(ctx, submitted) == submitted
+            return
 
-        # The context must remain safely destructible either way.
-        del ctx, ops
+        for op in ops:
+            op.set_callback(completed.append)
+        try:
+            if not hasattr(ctx, "process_events"):
+                first = backend.Operation.write(b"y", fd, 0)
+                first.set_callback(pause)
+                assert ctx.submit(first) == 1
+                assert entered.wait(5)
+            with pytest.raises((OverflowError, RuntimeError)):
+                ctx.submit(*ops)
+        finally:
+            release.set()
+
+        try:
+            wait_until(ctx, lambda: len(completed) >= op_count)
+            assert completed == [1] * op_count
+            rejected = ops[-1]
+            assert ctx.submit(rejected) == 1
+            wait_until(ctx, lambda: len(completed) > op_count)
+            assert rejected.get_value() == 1
+            assert completed == [1] * (op_count + 1)
+            file.seek(rejected.offset)
+            assert file.read() == b"x"
+        finally:
+            if hasattr(ctx, "close"):
+                ctx.close()
 
 
 def test_cancel_on_real_operation_does_not_crash(tmp_path, backend):
@@ -363,22 +379,7 @@ def test_cancel_on_real_operation_does_not_crash(tmp_path, backend):
 
 
 def test_linux_aio_operation_context_back_reference_clears_on_completion(tmp_path):
-    """linux_aio only: submit() makes each accepted Operation hold a
-    strong reference to its own Context (via the `.context` property)
-    while genuinely in flight - so it stays usable (e.g. to call
-    `op.context.cancel(op)`) even if the caller drops their own Context
-    reference early - but this back-reference is cleared once the
-    Operation reaches a terminal state (drained via process_events()/
-    cancel()), not held forever.
-
-    Holding it past completion (the original behavior) created an
-    uncollectable reference cycle: registry -> Operation -> context ->
-    Context -> registry. PyO3 classes don't participate in Python's
-    cyclic GC, so once accepted, plain refcounting could never reclaim
-    either object even after the operation finished, leaking both Python
-    objects and - until something else eventually dropped the Context -
-    the underlying kernel AIO context/eventfd too.
-    """
+    """Keep the context alive until completion and then release it."""
     linux_aio = import_backend_or_skip("caio.linux_aio")
 
     with open(str(tmp_path / "temp.bin"), "wb+") as f:
@@ -538,13 +539,13 @@ def test_operation_self_referential_callback_cycle_is_collectible_by_gc(backend)
     e.g. `op.set_callback(lambda res: op.get_value())` to stash the result
     somewhere) forms a genuine reference cycle: op -> callback -> cell -> op.
     Plain refcounting can never free this on its own - cyclic GC must find and
-    break it, via each C backend's Operation now supporting the GC protocol
+    break it, via each native backend's Operation now supporting the GC protocol
     (Py_TPFLAGS_HAVE_GC / tp_traverse / tp_clear), same as python_aio's plain
     Python class already did without any extra work.
 
     Unlike test_linux_aio_abandoned_operation_is_collectible_by_gc above,
     this doesn't need a Context at all - the cycle is entirely within the
-    Operation object itself, so it's a scenario all four backends can hit,
+    Operation object itself, so it's a scenario all backends can hit,
     not just the two native ones with a `.context` back-reference.
     """
     def make_cycle():
@@ -567,24 +568,7 @@ def test_operation_self_referential_callback_cycle_is_collectible_by_gc(backend)
 
 
 def test_resubmission_behavior_is_backend_specific(tmp_path, backend):
-    """All four backends now agree that submit()-ing the same Operation
-    object twice back to back, with no drain in between, must silently
-    skip the second attempt - none of them will ever hand out two
-    concurrent dispatches of the same one-shot Operation:
-
-    - thread_aio marks "in_progress" sticky forever (never reset), so a
-      second submit() always silently skips it, regardless of timing.
-    - linux_uring/linux_aio reset "in_progress" only once the operation
-      actually completes; since this test never calls flush() (the only
-      thing that hands submitted SQEs to the kernel for linux_uring's
-      default, non-SQPOLL mode), the operation cannot possibly have
-      completed yet, so the second submit() is deterministically skipped
-      here too - otherwise the kernel would end up with two concurrent
-      iocbs/SQEs pointing at the same buffer, a real data race for reads.
-    - python_aio now has the same in-flight guard as the other three
-      (Operation.in_progress, checked/set under Context's own lock).
-
-    This test exists to catch any regression in this shared guarantee."""
+    """Each operation can enter the queue only once."""
     with open(str(tmp_path / "temp.bin"), "wb+") as f:
         fd = f.fileno()
         ctx = backend.Context(max_requests=4)
@@ -625,14 +609,7 @@ def test_linux_aio_rejects_concurrent_resubmit(tmp_path):
 
 
 def test_submit_same_operation_object_twice_in_one_batch_is_accepted_once(tmp_path, backend):
-    """All four backends: submitting the same in-flight Operation object
-    twice within a single submit() call must only ever be accepted once -
-    not twice with two different RequestIds/dispatches silently
-    overwriting each other. A prior bug (thread_aio/linux_aio/linux_uring)
-    accepted both occurrences (each one's own already-in-progress check
-    ran before either was actually marked), causing the underlying I/O to
-    happen twice with only one completion ever delivered.
-    """
+    """Accept only one request for each operation in a batch."""
     path = tmp_path / "data.bin"
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT, 0o600)
     try:
@@ -656,20 +633,7 @@ def test_submit_same_operation_object_twice_in_one_batch_is_accepted_once(tmp_pa
 
 
 def test_resubmit_after_short_transfer_uses_original_size(tmp_path, polling_backend):
-    """linux_uring, linux_aio: an operation that once got a short read must
-    not be resubmittable at all (both are one-shot on the shared caio-core
-    engine now - design/generalized-safe-design.md decision #4), and a
-    fresh `Operation.read(nbytes, ...)` retrying the same read must still
-    ask for the ORIGINAL requested size, not the smaller amount the short
-    read actually transferred - otherwise a retried read would be silently
-    capped forever, even once more data became available and a full-size
-    transfer would succeed.
-
-    No error involved - just a short read (fewer bytes available than
-    requested) followed by more data actually showing up before the
-    retry, so the only way the second read comes back short is if the
-    request size itself got silently clamped.
-    """
+    """After a short read, use a new operation with the original size."""
     path = tmp_path / "data.bin"
     path.write_bytes(b"abcd")
 
@@ -1307,17 +1271,7 @@ def test_thread_aio_drop_waits_for_a_genuinely_blocked_worker(tmp_path):
 
 
 def test_linux_aio_cancel_from_wrong_context_is_rejected(tmp_path):
-    """linux_aio only: cancelling an Operation through a Context it was
-    never submitted through must be rejected, not silently routed to a
-    same-numbered but completely unrelated request in that other Context.
-
-    Each Context's own request-ID sequence starts at 0 independently, so
-    the very first operation submitted through any two Contexts both get
-    local RequestId(0) - a bare RequestId alone can't tell them apart.
-    caio-core pairs every ID with the ContextId that issued it, and checks
-    it in Engine::cancel() before ever touching that Context's own
-    registry.
-    """
+    """Reject cancellation from a different context."""
     linux_aio = import_backend_or_skip("caio.linux_aio")
 
     path_a = tmp_path / "a.bin"
@@ -1385,3 +1339,217 @@ def test_uring_cancel_from_wrong_context_does_not_disturb_other_context(tmp_path
     finally:
         os.close(fd_a)
         os.close(fd_b)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file descriptors")
+@pytest.mark.parametrize("method", ["read", "write", "fsync", "fdsync"])
+def test_thread_error_result(tmp_path, method):
+    thread = import_backend_or_skip("caio.thread_aio")
+    args = {"read": (8, -1, 0), "write": (b"abc", -1, 0)}
+    op = getattr(thread.Operation, method)(*args.get(method, (-1,)))
+    results = []
+    op.set_callback(results.append)
+    ctx = thread.Context(pool_size=1)
+    try:
+        assert ctx.submit(op) == 1
+        wait_until(ctx, lambda: bool(results))
+        assert results == [-1]
+        assert op.result == -1
+        assert op.error == errno.EBADF
+        assert op.nbytes == {"read": -1, "write": 3}.get(method, 0)
+        with pytest.raises(SystemError):
+            op.get_value()
+        assert ctx.submit(op) == 0
+        with (tmp_path / "data").open("w+b", buffering=0) as file:
+            retry = thread.Operation.write(b"x", file.fileno(), 0)
+            retry.set_callback(results.append)
+            assert ctx.submit(retry) == 1
+            wait_until(ctx, lambda: len(results) == 2)
+            assert results == [-1, 1]
+            assert retry.error == 0
+            assert file.read() == b"x"
+    finally:
+        ctx.close()
+
+
+@pytest.mark.parametrize(
+    ("offset", "expected"),
+    [(0, b"ab\x00c"), (1, b"b\x00c"), (4, b""), ((1 << 32) + 1, b"")],
+)
+def test_read_completion_size(tmp_path, backend, offset, expected):
+    with (tmp_path / "data").open("w+b", buffering=0) as file:
+        file.write(b"ab\x00c")
+        file.seek(2)
+        ctx = backend.Context(max_requests=4)
+        op = backend.Operation.read(4, file.fileno(), offset)
+        results = []
+        op.set_callback(lambda n: results.append((n, op.nbytes, op.get_value())))
+        try:
+            assert op.nbytes == 4
+            assert ctx.submit(op) == 1
+            wait_until(ctx, lambda: bool(results))
+            # The Python backend keeps the requested size after a short read.
+            size = 4 if backend is python_aio else len(expected)
+            assert results == [(len(expected), size, expected)]
+            assert op.nbytes == size
+            assert op.get_value() == expected
+            assert op.offset == offset
+            assert file.tell() == 2
+        finally:
+            if hasattr(ctx, "close"):
+                ctx.close()
+
+
+def test_batch_keeps_offsets_and_callbacks(tmp_path, backend):
+    blocks = [bytes([i, 0, 255 - i]) for i in range(8)]
+    with (tmp_path / "data").open("w+b", buffering=0) as file:
+        file.write(bytes(24))
+        file.seek(5)
+        ctx = backend.Context(max_requests=16)
+        results = []
+        try:
+            for method in ("write", "read"):
+                ops = []
+                for i in (7, 0, 4, 2, 1, 5, 6, 3):
+                    arg = blocks[i] if method == "write" else 3
+                    op = getattr(backend.Operation, method)(arg, file.fileno(), i * 3)
+                    op.set_callback(lambda n, i=i: results.append((i, n)))
+                    ops.append(op)
+                assert ctx.submit(*ops) == len(ops)
+                wait_until(ctx, lambda: len(results) >= len(blocks))
+                assert sorted(results) == [(i, 3) for i in range(8)]
+                assert ctx.submit(*ops) == 0
+                assert file.tell() == 5
+                for op in ops:
+                    value = 3 if method == "write" else blocks[op.offset // 3]
+                    assert op.get_value() == value
+                results.clear()
+            file.seek(0)
+            assert file.read() == b"".join(blocks)
+        finally:
+            if hasattr(ctx, "close"):
+                ctx.close()
+
+
+def test_linux_aio_partial_submit_releases_tail(tmp_path):
+    aio = import_backend_or_skip("caio.linux_aio")
+    ctx = aio.Context(max_requests=8)
+    with (tmp_path / "data").open("w+b", buffering=0) as file:
+        first = aio.Operation.write(b"a", file.fileno(), 0)
+        bad = aio.Operation.write(b"x", -1, 1)
+        last = aio.Operation.write(b"b", file.fileno(), 1)
+        done = []
+        last.set_callback(done.append)
+        assert ctx.submit(first, bad, last) == 1
+        assert drain(ctx, 1) == 1
+        assert first.get_value() == 1
+        assert not done
+        with pytest.raises(ValueError, match="EBADF"):
+            ctx.submit(bad)
+        assert ctx.submit(last) == 1
+        assert drain(ctx, 1) == 1
+        assert done == [1]
+        assert os.pread(file.fileno(), 2, 0) == b"ab"
+
+
+def test_callback_can_reuse_only_slot(tmp_path, backend):
+    with (tmp_path / "data").open("w+b", buffering=0) as file:
+        ctx = backend.Context(max_requests=1)
+        write = backend.Operation.write(b"abc", file.fileno(), 0)
+        read = backend.Operation.read(3, file.fileno(), 0)
+        submitted = []
+        completed = []
+
+        def on_write(n):
+            submitted.append((n, write.get_value(), ctx.submit(read)))
+
+        write.set_callback(on_write)
+        read.set_callback(completed.append)
+        try:
+            assert ctx.submit(write) == 1
+            wait_until(ctx, lambda: submitted and completed)
+            assert submitted == [(3, 3, 1)]
+            assert completed == [3]
+            assert read.get_value() == b"abc"
+        finally:
+            if hasattr(ctx, "close"):
+                ctx.close()
+
+
+def test_closed_context_does_not_claim_request(tmp_path, backend):
+    ctx = backend.Context(max_requests=2)
+    if not hasattr(ctx, "close"):
+        pytest.skip("This context has no close method")
+    ctx.close()
+    ctx.close()
+    with (tmp_path / "data").open("w+b", buffering=0) as file:
+        op = backend.Operation.write(b"retry", file.fileno(), 2)
+        results = []
+        op.set_callback(results.append)
+        with pytest.raises(RuntimeError):
+            ctx.submit(op)
+        assert not results
+        assert file.tell() == 0
+        assert not file.read()
+        retry = backend.Context(max_requests=2)
+        try:
+            assert retry.submit(op) == 1
+            wait_until(retry, lambda: bool(results))
+            assert results == [5]
+            assert file.read() == b"\x00\x00retry"
+        finally:
+            retry.close()
+
+
+@pytest.mark.parametrize("name", ["thread_aio", "windows_iocp"])
+def test_worker_python_state_lifetime(tmp_path, name):
+    """Check the lifetime of thread-local data across three callbacks."""
+    backend = import_backend_or_skip(f"caio.{name}")
+    opts = {"pool_size": 1} if name == "thread_aio" else {}
+    local = threading.local()
+    results = []
+    done = threading.Event()
+
+    def callback(n):
+        local.count = getattr(local, "count", 0) + 1
+        results.append((n, local.count))
+        done.set()
+
+    with (tmp_path / "data").open("w+b", buffering=0) as file:
+        ctx = backend.Context(**opts)
+        try:
+            for i in range(3):
+                done.clear()
+                op = backend.Operation.write(b"x", file.fileno(), i)
+                op.set_callback(callback)
+                assert ctx.submit(op) == 1
+                assert done.wait(5)
+        finally:
+            ctx.close()
+        if (name == "thread_aio" and os.name == "nt"
+                and getattr(sys, "_is_gil_enabled", lambda: True)()):
+            assert results == [(1, 1)] * 3
+        else:
+            assert results == [(1, 1), (1, 2), (1, 3)]
+
+
+@pytest.mark.parametrize("name", ["thread_aio", "windows_iocp"])
+def test_worker_exit_with_idle_context(name):
+    """An idle worker must let the interpreter exit."""
+    backend = import_backend_or_skip(f"caio.{name}")
+    code = f"""
+import tempfile
+import threading
+import {backend.__name__} as backend
+
+ctx = backend.Context()
+with tempfile.TemporaryDirectory() as root:
+    with open(root + '/data', 'w+b') as file:
+        done = threading.Event()
+        op = backend.Operation.write(b'x', file.fileno(), 0)
+        op.set_callback(lambda n: done.set())
+        assert ctx.submit(op) == 1
+        assert done.wait(5)
+        assert op.get_value() == 1
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=15)

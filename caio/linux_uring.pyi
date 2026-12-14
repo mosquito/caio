@@ -4,8 +4,8 @@ from typing import Any
 
 from .abstract import AbstractContext, AbstractOperation
 
-# True if this kernel/process can actually negotiate IORING_SETUP_SQPOLL -
-# probed once at import time (see linux_uring.c's PyInit_linux_uring).
+# True if this kernel/process can actually negotiate IORING_SETUP_SQPOLL.
+# The native extension checks this when it loads.
 SQPOLL_ALLOWED: bool
 FTRUNCATE_SUPPORTED: bool
 

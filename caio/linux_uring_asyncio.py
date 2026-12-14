@@ -13,9 +13,7 @@ class AsyncioContext(AsyncioContextBase):
     CONTEXT_CLASS = Context
 
     def _create_context(self, max_requests, **kwargs):
-        # SQPOLL_ALLOWED reflects a real kernel/capability probe done once
-        # at import time (see linux_uring.c) - default to it rather than
-        # to sqpoll=False, but let an explicit caller kwarg win either way.
+        # Use the probe result unless the caller supplied a value.
         kwargs.setdefault("sqpoll", SQPOLL_ALLOWED)
         context = super()._create_context(max_requests, **kwargs)
         self.loop.add_reader(context.fileno, self._on_read_event)
@@ -40,9 +38,28 @@ class AsyncioContext(AsyncioContextBase):
     async def submit(self, op):
         if self._closed:
             raise RuntimeError("context is closed")
-        if isinstance(op, Operation) and op.is_filesystem:
+        if not isinstance(op, Operation):
+            return await super().submit(op)
+        if op.is_filesystem:
             return await self._submit_filesystem(op)
-        return await super().submit(op)
+        async with self.semaphore:
+            future = self.loop.create_future()
+            self._start_filesystem(op, future)
+            self._on_submitted()
+            try:
+                await future
+            except asyncio.CancelledError:
+                # Keep the slot until the original request completes.
+                if not op.completed:
+                    done = self.loop.create_future()
+                    op.set_callback(partial(self._on_done, done))
+                    try:
+                        self.context.cancel(op)
+                    except OverflowError:
+                        self.context.flush()
+                    await wait_completion(done)
+                raise
+            return op.get_value()
 
     def _start_filesystem(self, op, future):
         op.set_callback(partial(self._on_done, future))
@@ -193,15 +210,7 @@ class AsyncioContext(AsyncioContextBase):
         await self.submit(Operation.symlinkat(src, dst))
 
     def _on_submitted(self):
-        # Non-SQPOLL flush() completes page-cache ops inline (drain_cq fires
-        # futures before `await future` even suspends); SQPOLL just wakes
-        # the kernel thread if it's asleep - and only when it's actually
-        # gone idle, so eager per-op flush() is already close to syscall-
-        # free there. Batching doesn't reduce a cost that's mostly already
-        # gone - measured no meaningful difference either way - so ignore
-        # deferred whenever the kernel actually negotiated SQPOLL (not
-        # just what was requested - EPERM/EINVAL can silently fall back to
-        # a plain ring, see linux_uring.c's flag_table_sqpoll).
+        # Check the active mode. The kernel can reject SQPOLL.
         if not self.deferred or self.context.sqpoll:
             self.context.flush()
             return

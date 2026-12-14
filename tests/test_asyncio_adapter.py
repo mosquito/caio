@@ -178,6 +178,21 @@ async def test_cancel_before_first_step_runs(tmp_path, async_context, asyncio_ex
 
 
 @aiomisc.timeout(5)
+async def test_uring_cancel_waits_for_write(tmp_path):
+    uring = import_backend_or_skip("caio.linux_uring_asyncio")
+    async with uring.AsyncioContext(max_requests=1, deferred=True, sqpoll=False) as ctx:
+        with (tmp_path / "cancel").open("wb") as file:
+            op = uring.Operation.write(b"x", file.fileno(), 0)
+            task = asyncio.create_task(ctx.submit(op))
+            await asyncio.sleep(0)
+            assert op.submitted
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert op.completed
+
+
+@aiomisc.timeout(5)
 async def test_zero_byte_read_and_write(tmp_path, async_context):
     context = async_context
     with open(str(tmp_path / "temp.bin"), "wb+") as fp:  # noqa: ASYNC230 (brief sync setup, not the operation under test)
