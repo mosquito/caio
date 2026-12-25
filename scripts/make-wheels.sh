@@ -11,6 +11,8 @@ fi
 if [[ -f /etc/alpine-release ]]; then
     platform=musllinux_1_2
     export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=-crt-static"
+elif [[ "$(uname -m)" == riscv64 ]]; then
+    platform=manylinux_2_39
 else
     platform=manylinux_2_34
 fi
@@ -27,6 +29,6 @@ for abi in "$@"; do
         --locked --release --compatibility "$platform" -i "$python" -o dist
     # Import the installed wheel outside the source directory.
     site=$(mktemp -d)
-    uv pip install --python "$python" --target "$site" --no-deps dist/caio-*-"$abi"-"$platform"*.whl
+    uv pip install --python "$python" --target "$site" --no-deps dist/caio-*-"$abi"-*"$platform"*.whl
     (cd "$site" && "$python" -c 'import caio._native, caio.thread_aio')
 done
