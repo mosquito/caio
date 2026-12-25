@@ -14,7 +14,7 @@ jobs:
         python: [cp310-cp310, cp311-cp311, cp312-cp312, cp313-cp313, cp314-cp314, cp314-cp314t, cp315-cp315, cp315-cp315t]
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
       - name: Set version from release tag
         if: github.event_name == 'release'
         run: uv version --frozen "${GITHUB_REF_NAME#v}"
@@ -44,7 +44,7 @@ jobs:
         python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t"]
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "${{ matrix.python }}"
       - uses: dtolnay/rust-toolchain@stable
