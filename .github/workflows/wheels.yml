@@ -12,16 +12,30 @@ jobs:
         arch: [x86_64, aarch64]
         image: [manylinux_2_34, musllinux_1_2]
         python: [cp310-cp310, cp311-cp311, cp312-cp312, cp313-cp313, cp314-cp314, cp314-cp314t, cp315-cp315, cp315-cp315t]
+        include:
+          - { arch: riscv64, image: manylinux_2_39, python: cp310-cp310 }
+          - { arch: riscv64, image: manylinux_2_39, python: cp311-cp311 }
+          - { arch: riscv64, image: manylinux_2_39, python: cp312-cp312 }
+          - { arch: riscv64, image: manylinux_2_39, python: cp313-cp313 }
+          - { arch: riscv64, image: manylinux_2_39, python: cp314-cp314 }
+          - { arch: riscv64, image: manylinux_2_39, python: cp314-cp314t }
+          - { arch: riscv64, image: manylinux_2_39, python: cp315-cp315 }
+          - { arch: riscv64, image: manylinux_2_39, python: cp315-cp315t }
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
       - name: Set version from release tag
         if: github.event_name == 'release'
         run: uv version --frozen "${GITHUB_REF_NAME#v}"
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.arch == 'riscv64'
+        with:
+          platforms: riscv64
       # Run JavaScript actions on the host. Alpine on ARM64 cannot run them.
       - name: Build and import the Linux wheel
         run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work \
+          docker run --rm ${{ matrix.arch == 'riscv64' && '--platform linux/riscv64' || '' }} \
+            -v "$GITHUB_WORKSPACE:/work" -w /work \
             quay.io/pypa/${{ matrix.image }}_${{ matrix.arch }} \
             bash scripts/make-wheels.sh ${{ matrix.python }}
       - uses: actions/upload-artifact@v4
