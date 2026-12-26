@@ -5,7 +5,7 @@ on:
 
 jobs:
   wheels-linux:
-    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || matrix.arch == 'riscv64' && 'ubuntu-24.04-riscv' || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -23,14 +23,19 @@ jobs:
           - { arch: riscv64, image: manylinux_2_39, python: cp315-cp315t }
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v5
       - name: Set version from release tag
         if: github.event_name == 'release'
         run: uv version --frozen "${GITHUB_REF_NAME#v}"
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.arch == 'riscv64'
+        with:
+          platforms: riscv64
       # Run JavaScript actions on the host. Alpine on ARM64 cannot run them.
       - name: Build and import the Linux wheel
         run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work \
+          docker run --rm ${{ matrix.arch == 'riscv64' && '--platform linux/riscv64' || '' }} \
+            -v "$GITHUB_WORKSPACE:/work" -w /work \
             quay.io/pypa/${{ matrix.image }}_${{ matrix.arch }} \
             bash scripts/make-wheels.sh ${{ matrix.python }}
       - uses: actions/upload-artifact@v4
@@ -53,7 +58,7 @@ jobs:
         python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t"]
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v5
         with:
           python-version: "${{ matrix.python }}"
       - uses: dtolnay/rust-toolchain@stable
