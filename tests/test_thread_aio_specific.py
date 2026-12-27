@@ -86,3 +86,24 @@ def test_context_released_by_its_own_worker_frees_the_pool(tmp_path):
         f"VmData grew by {growth} MiB over {iterations} Contexts released "
         f"on {sorted(dealloc_threads)} - the pool or a worker stack leaks"
     )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires sparse file support")
+def test_write_preserves_large_offset(tmp_path):
+    """A truncated offset would overwrite the second byte of the file."""
+    offset = (1 << 32) + 1
+    with (tmp_path / "data").open("w+b", buffering=0) as file:
+        file.write(b"ABCD")
+        done = threading.Event()
+        ctx = thread_aio.Context(max_requests=1, pool_size=1)
+        try:
+            op = thread_aio.Operation.write(b"W", file.fileno(), offset)
+            op.set_callback(lambda _: done.set())
+            assert ctx.submit(op) == 1
+            assert done.wait(5), "write never completed"
+            file.seek(0)
+            assert file.read(4) == b"ABCD"
+            file.seek(offset)
+            assert file.read(1) == b"W"
+        finally:
+            ctx.close()
