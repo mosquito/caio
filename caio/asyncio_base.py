@@ -20,6 +20,13 @@ async def wait_completion(
     or is cancelled, raise its exception. Read the value with future.result().
     """
     cancelled = None
+    if future.done():
+        # A fast worker can finish before wrap_future returns. Give a
+        # pending cancellation a chance to reach the owner of the result.
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError as error:
+            cancelled = error
     while not future.done():
         try:
             await asyncio.shield(future)

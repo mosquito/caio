@@ -195,3 +195,27 @@ async def test_cancel_close_with_reused_fd(worker_context, tmp_path, monkeypatch
         assert os.fstat(fd).st_size == 0
     finally:
         os.close(fd)
+
+
+@aiomisc.timeout(5)
+async def test_cancel_open_already_done(tmp_path, monkeypatch):
+    backend = import_backend_or_skip("caio.linux_aio_asyncio")
+    async with backend.AsyncioContext(max_requests=1) as context:
+        opened = []
+
+        def complete_before_cancel(func, *args):
+            future = asyncio.get_running_loop().create_future()
+            future.set_result(func(*args))
+            if func is os.open:
+                opened.append(future.result())
+                asyncio.current_task().cancel()
+            return future
+
+        monkeypatch.setattr(context, "_schedule", complete_before_cancel)
+        task = asyncio.create_task(context.open(
+            tmp_path / "file", os.O_CREAT | os.O_RDWR,
+        ))
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        with pytest.raises(OSError):
+            os.fstat(opened[0])
