@@ -101,11 +101,24 @@ pub unsafe fn io_cancel(ctx: AioContextT, iocb: *mut Iocb) -> io::Result<IoEvent
     Ok(event)
 }
 
+// SYS_io_getevents uses two kernel longs, even when libc uses time64
+// on a 32-bit kernel ABI. The x32 ABI shares the x86-64 syscall layout.
+#[cfg(target_arch = "x86_64")]
+type KernelLong = i64;
+#[cfg(not(target_arch = "x86_64"))]
+type KernelLong = libc::c_long;
+
+#[repr(C)]
+struct KernelTimespec {
+    tv_sec: KernelLong,
+    tv_nsec: KernelLong,
+}
+
 pub fn io_getevents(
     ctx: AioContextT,
     min_nr: usize,
     max_nr: usize,
-    timeout: Option<libc::timespec>,
+    timeout: Option<std::time::Duration>,
 ) -> io::Result<Vec<IoEvent>> {
     let mut events = Vec::new();
     events
@@ -113,14 +126,13 @@ pub fn io_getevents(
         .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e.to_string()))?;
     // A signal must not start a new timeout period.
     let deadline = match timeout {
-        Some(ts) => {
-            let duration = std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
+        Some(duration) => {
             let deadline = std::time::Instant::now()
                 .checked_add(duration)
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        format!("timeout {ts:?} is too large to represent"),
+                        format!("timeout {duration:?} is too large to represent"),
                     )
                 })?;
             Some(deadline)
@@ -131,14 +143,14 @@ pub fn io_getevents(
     let result = loop {
         let mut ts = deadline.map(|d| {
             let remaining = d.saturating_duration_since(std::time::Instant::now());
-            libc::timespec {
+            KernelTimespec {
                 tv_sec: remaining.as_secs() as _,
                 tv_nsec: remaining.subsec_nanos() as _,
             }
         });
         let ts_ptr = ts
             .as_mut()
-            .map(|t| t as *mut libc::timespec)
+            .map(|t| t as *mut KernelTimespec)
             .unwrap_or(std::ptr::null_mut());
 
         let outcome = unsafe {
