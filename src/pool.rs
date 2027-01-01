@@ -164,11 +164,17 @@ fn full() -> PyErr {
 
 #[cfg(unix)]
 fn execute(o: &Operation) -> i64 {
+    // On 32-bit glibc, off_t may still be 32 bits (e.g. Debian i386).
+    #[cfg(not(all(target_os = "linux", target_env = "gnu", target_pointer_width = "32")))]
+    use libc::{pread, pwrite};
+    #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "32"))]
+    use libc::{pread64 as pread, pwrite64 as pwrite};
+
     let buf = o.state.lock().unwrap().buffer().cast();
     let result = unsafe {
         match o.kind {
-            Kind::Read => libc::pread(o.fileno, buf, o.nbytes as usize, o.offset as _),
-            Kind::Write => libc::pwrite(o.fileno, buf, o.nbytes as usize, o.offset as _),
+            Kind::Read => pread(o.fileno, buf, o.nbytes as usize, o.offset as _),
+            Kind::Write => pwrite(o.fileno, buf, o.nbytes as usize, o.offset as _),
             #[cfg(target_os = "linux")]
             Kind::DataSync => libc::fdatasync(o.fileno) as isize,
             _ => libc::fsync(o.fileno) as isize,
