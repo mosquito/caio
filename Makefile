@@ -1,12 +1,15 @@
-.PHONY: build sdist wheel mac_wheel linux_wheel
+.PHONY: build sdist wheel pure_wheel mac_wheel linux_wheel
 
-build: sdist mac_wheel linux_wheel
+build: sdist pure_wheel mac_wheel linux_wheel
 
 sdist:
 	uv build --sdist
 
 wheel:
 	uv build --wheel
+
+pure_wheel:
+	uvx hatchling build -t wheel
 
 mac_wheel:
 	for python in 3.10 3.11 3.12 3.13 3.14 3.15 3.14t 3.15t; do \

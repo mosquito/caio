@@ -88,7 +88,6 @@ jobs:
           overwrite: true
           retention-days: 7
 
-  # Install metadata in the environment. Import the Python sources without a local extension.
   free-threaded-python-only:
     needs: lint
     runs-on: ubuntu-latest
@@ -101,12 +100,13 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "${{ matrix.python }}t"
-      - uses: dtolnay/rust-toolchain@stable
-      - run: uv sync --locked --extra develop --no-editable
+      - run: make pure_wheel
+      - run: uv sync --locked --extra develop --no-install-project
+      - run: uv pip install --no-deps dist/*-py3-none-any.whl
       - name: Check the Python fallback without the native module
         run: |
-          uv run --no-sync python -c "import caio, sys; assert not sys._is_gil_enabled(); assert caio.variants == (caio.python_aio,)"
-          uv run --no-sync python -m pytest -sv tests
+          uv run --no-sync python -I -c "import caio, sys; assert not sys._is_gil_enabled(); assert caio.variants == (caio.python_aio,)"
+          uv run --no-sync python -I -m pytest -sv tests
         env:
           FORCE_COLOR: 1
 

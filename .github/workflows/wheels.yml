@@ -4,6 +4,39 @@ on:
   workflow_call:
 
 jobs:
+  wheel-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Set version from release tag
+        if: github.event_name == 'release'
+        run: uv version --frozen "${GITHUB_REF_NAME#v}"
+      - run: make pure_wheel
+      - name: Check the pure Python wheel
+        run: |
+          uv run --no-project --with dist/*-py3-none-any.whl python -I - dist/*-py3-none-any.whl <<'PY'
+          import sys
+          from zipfile import ZipFile
+
+          import caio
+
+          with ZipFile(sys.argv[1]) as wheel:
+              assert not any(name.endswith((".so", ".pyd")) for name in wheel.namelist())
+          assert caio.variants == (caio.python_aio,)
+          assert caio.variants_asyncio == (caio.python_aio_asyncio,)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'release'
+        with:
+          name: wheel-python
+          path: dist/*-py3-none-any.whl
+          if-no-files-found: error
+      - uses: softprops/action-gh-release@v2
+        if: github.event_name == 'release'
+        with:
+          files: dist/*-py3-none-any.whl
+
   wheels-linux:
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     strategy:
