@@ -215,10 +215,7 @@ impl AioContext {
                 self.id,
                 min_requests as usize,
                 max_requests as usize,
-                (timeout >= 0).then_some(libc::timespec {
-                    tv_sec: timeout as _,
-                    tv_nsec: 0,
-                }),
+                (timeout >= 0).then(|| std::time::Duration::from_secs(timeout as u64)),
             )
         };
         let events = if min_requests > 0 && timeout != 0 {
